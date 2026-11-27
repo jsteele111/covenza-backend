@@ -61,8 +61,8 @@ const FEE = 100;
 const WINDOW = 1800;
 const TERM = 90;
 const APR = 200;                      // 2.0%
-const DEPOSIT_BPS = 500n;             // 5%
-const TIER = { vol: 500, minDep: 500, maxTerm: 120 * 86400, cap: 10000, prem: 25 };
+const DEPOSIT_BPS = 1250n;            // 12.5% (S6 decision, 27 Nov 2026; was 5%)
+const TIER = { vol: 500, minDep: 1250, maxTerm: 120 * 86400, cap: 10000, prem: 25 };
 const SIZES = [50, 100, 200, 300, 400, 600, 800, 1000];   // WETH principal
 
 const Q192 = 2n ** 192n;
@@ -331,7 +331,7 @@ const report = { gas: {}, sizes: [], scenarios: [] };
       L(`Largest size that fits: ${report.maxSize ?? "none"} WETH`);
     }
     if (report.scenarios.length) {
-      L(`Loan: ${report.maxSize} WETH for ${TERM} days at 2.0%, 5% deposit. Depth = pool depth over the last 30 min vs at the start (the minimum set here is 50%).`);
+      L(`Loan: ${report.maxSize} WETH for ${TERM} days at 2.0%, 12.5% deposit. Depth = pool depth over the last 30 min vs at the start (the minimum set here is 50%).`);
       L("Scenario                                        Settle   Depth   Vault     Reserve  Lender     Borrower  Net");
       for (const r of report.scenarios) {
         const head = `${r.name.padEnd(46)} ${r.atSettle.toFixed(4)} ${String(r.depthPct + "%").padStart(6)}`;

@@ -18,7 +18,7 @@ const { ethers } = require("hardhat");
  *     1.20 WETH per wstETH, with deep liquidity and full price history.
  *   - The contract's three tier slots are an enum, so the "Matched pair"
  *     tier occupies the Blue chip slot in THIS deployment only:
- *     5% assumed volatility, 5% minimum deposit, 120-day maximum term,
+ *     5% assumed volatility, 12.5% minimum deposit, 120-day maximum term,
  *     100% exposure cap, 25 bps a year premium.
  *   - Protocol fee set to zero so the numbers line up with the worked
  *     example in the brief (a real deployment would add the borrower's
@@ -26,8 +26,14 @@ const { ethers } = require("hardhat");
  *
  * The four checks from the brief:
  *   1. The vault takes a WETH loan and values wstETH in WETH via the TWAP.
- *   2. A 100% cap and a 5% minimum deposit pass the factory's checks.
- *   3. The exposure and loss budgets behave sensibly at about 20x.
+ *   2. A 100% cap and a 12.5% minimum deposit pass the factory's checks.
+ *   3. The exposure and loss budgets behave sensibly at about 9x.
+ *
+ * The minimum deposit was 5% (about 20x) in the brief. It is 12.5% since the
+ * S6 insurance rerun (scripts/model-carry-insurance.js, decision 27 Nov 2026):
+ * at 5% the 0.25% premium did not cover a 2022-style 7% depeg; at 12.5% it
+ * covers that and a 12% depeg at every term, and a 7-8% discount at
+ * settlement costs the borrower, not the protection reserve.
  *   4. A matched-pairs-only deployment keeps the per-asset tiers safe.
  * Plus the settlement outcomes from the worked example.
  *
@@ -52,7 +58,7 @@ const SPECULATIVE = 2;
 const P        = E("1000");        // principal
 const APR      = 200;              // 2.0% fixed
 const TERM     = 90;               // days
-const D        = E("50");          // deposit, 5%
+const D        = E("125");         // deposit, 12.5%
 const RESERVE  = E("1000");        // protection reserve funded by the operator
 
 const ENTRY_PRICE = 1.20;                 // WETH per wstETH at the start
@@ -61,7 +67,7 @@ const FAIR_PRICE  = ENTRY_PRICE * 1.0074; // after a normal quarter's staking yi
 // --- Matched-pair tier ---
 const TIER = {
   assumedVolBps:       500,        // 5%: volatility BETWEEN the pair
-  minDepositBps:       500,        // 5%
+  minDepositBps:       1250,       // 12.5% (S6 decision; was 5%)
   maxTermSeconds:      120 * 86400,
   maxExposureBps:      10000,      // 100%
   insurancePremiumBps: 25,         // 0.25% a year
@@ -278,27 +284,27 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
     });
   });
 
-  describe("Check 2: the factory accepts a 100% cap and a 5% minimum deposit", function () {
-    it("stores the matched-pair tier and sets the 90-day floor at 5% (the volatility formula gives ~4.6%)", async function () {
+  describe("Check 2: the factory accepts a 100% cap and a 12.5% minimum deposit", function () {
+    it("stores the matched-pair tier and sets the 90-day floor at 12.5% (the volatility formula gives ~4.6%)", async function () {
       const env = await loadFixture(deployStack);
       const cfg = await env.registry.tierConfig(BLUE_CHIP);
       expect(cfg.maxExposureBps).to.equal(10000n);
-      expect(cfg.minDepositBps).to.equal(500n);
+      expect(cfg.minDepositBps).to.equal(1250n);
 
-      // Volatility part alone: 1.8 x 5% x sqrt((90 + 5) / 365) = 459 bps; the 5% minimum binds.
+      // Volatility part alone: 1.8 x 5% x sqrt((90 + 5) / 365) = 459 bps; the 12.5% minimum binds.
       const floor = await env.registry.minimumDepositBpsForTier(BLUE_CHIP, 90 * 86400);
-      expect(floor).to.equal(500n);
+      expect(floor).to.equal(1250n);
       expect(await env.factory.quoteMinimumDeposit(P, BLUE_CHIP, 90, false)).to.equal(D);
       const volOnly = 1.8 * 0.05 * Math.sqrt(95 / 365);
-      console.log(`      [volatility floor ${(volOnly * 100).toFixed(2)}%, tier minimum 5.00%, required deposit ${f2(D)} WETH]`);
+      console.log(`      [volatility floor ${(volOnly * 100).toFixed(2)}%, tier minimum 12.50%, required deposit ${f2(D)} WETH]`);
     });
 
-    it("refuses a deposit below 5%", async function () {
+    it("refuses a deposit below 12.5%", async function () {
       const env = await loadFixture(deployStack);
       await env.weth.mint(env.lender.address, P);
       await env.weth.connect(env.lender).approve(await env.factory.getAddress(), P);
       await expect(env.factory.connect(env.lender).deployVaultWithTier(
-        await env.weth.getAddress(), env.borrower.address, P, APR, TERM, false, E("40"), ethers.ZeroAddress, BLUE_CHIP))
+        await env.weth.getAddress(), env.borrower.address, P, APR, TERM, false, E("120"), ethers.ZeroAddress, BLUE_CHIP))
         .to.be.revertedWith("Deposit below the volatility floor for this tier and term");
     });
 
@@ -307,12 +313,12 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
       await env.weth.mint(env.lender.address, P);
       await env.weth.connect(env.lender).approve(await env.factory.getAddress(), P);
       await expect(env.factory.connect(env.lender).deployVaultWithTier(
-        await env.weth.getAddress(), env.borrower.address, P, APR, 121, false, E("60"), ethers.ZeroAddress, BLUE_CHIP))
+        await env.weth.getAddress(), env.borrower.address, P, APR, 121, false, E("130"), ethers.ZeroAddress, BLUE_CHIP))
         .to.be.revertedWith("Term exceeds the maximum for this risk tier");
     });
   });
 
-  describe("Check 3: the exposure and loss budgets at about 20x", function () {
+  describe("Check 3: the exposure and loss budgets at about 9x", function () {
     it("lets the whole principal into wstETH, but never the deposit", async function () {
       const env = await loadFixture(deployStack);
       const { vault } = await openLoan(env);
@@ -341,11 +347,11 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
       expect(value).to.be.lessThanOrEqual(P);
     });
 
-    it("loss budget: a ~4% discount stops new purchases but never sales, and nobody can force a close", async function () {
+    it("loss budget: a ~12% discount stops new purchases but never sales, and nobody can force a close", async function () {
       const env = await loadFixture(deployStack);
       const { vault } = await openLoan(env);
       await buyAll(env, vault);
-      await movePair(env, ENTRY_PRICE * 0.96);
+      await movePair(env, ENTRY_PRICE * 0.88);
 
       await expect(vault.connect(env.lender).settle()).to.be.revertedWith("Only borrower can close early");
       await vault.connect(env.borrower).swapBack(env.wst.getAddress(), E("10"), 1n);      // sale allowed
@@ -370,7 +376,8 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
         console.log(`      ${r.name.padEnd(32)} ${f2(r.returned).padStart(8)} ${f2(r.draw).padStart(9)} ` +
           `${f2(r.lender).padStart(9)} ${f2(r.borrower).padStart(10)} ${r.net.toFixed(2).padStart(12)}`);
       }
-      console.log("      (Borrower net = payout - 50 deposit - premium. Brief: +1.42, +1.42, -28.8, -50.65.)\n");
+      console.log("      (Borrower net = payout - 125 deposit - premium. At the brief's 5% deposit: +1.42, +1.42, -28.8, -50.65;\n" +
+                  "       the borrower's net is unchanged up to the old deposit, and the 8% case now costs the borrower, not the reserve.)\n");
     });
 
     it("normal quarter: lender paid in full, borrower about +1.4 WETH net", async function () {
@@ -379,7 +386,7 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
       results.push({ name: "Normal quarter (+0.74%)", ...r });
       expect(r.draw).to.equal(0n);
       expect(r.lender).to.equal(P + r.fee);
-      expect(F(r.borrower)).to.be.closeTo(52.07, 0.6);
+      expect(F(r.borrower)).to.be.closeTo(127.08, 0.6);
       expect(r.net).to.be.closeTo(1.42, 0.6);
     });
 
@@ -401,11 +408,21 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
       expect(r.net).to.be.closeTo(-28.8, 0.6);
     });
 
-    it("8% discount at settlement: reserve restores principal, interest lost, borrower gets 0", async function () {
+    it("8% discount at settlement: the 12.5% deposit absorbs it, lender paid in full, no reserve draw", async function () {
       const env = await loadFixture(deployStack);
       const r = await runQuarter(env, 0.08);
       results.push({ name: "8% discount at settlement", ...r });
-      expect(F(r.returned)).to.be.closeTo(976.4, 0.6);
+      expect(r.draw).to.equal(0n);
+      expect(r.lender).to.equal(P + r.fee);
+      expect(F(r.borrower)).to.be.closeTo(46.5, 0.6);
+      expect(r.net).to.be.closeTo(-79.1, 0.6);
+    });
+
+    it("15% discount at settlement: reserve restores principal, interest lost, borrower gets 0", async function () {
+      const env = await loadFixture(deployStack);
+      const r = await runQuarter(env, 0.15);
+      results.push({ name: "15% discount at settlement", ...r });
+      expect(F(r.returned)).to.be.closeTo(981.2, 1.0);
       expect(r.draw).to.equal(P - r.returned);
       expect(r.lender).to.equal(P);
       expect(r.borrower).to.equal(0n);
@@ -430,11 +447,11 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
         .to.be.revertedWith("Asset exceeds this vault's risk mandate");
     });
 
-    it("with no cross-pair pool approved, a USDC loan can't hold wstETH on the 5% tier", async function () {
+    it("with no cross-pair pool approved, a USDC loan can't hold wstETH on the matched-pair tier", async function () {
       const env = await loadFixture(deployStack);
       await env.registry.addAssetWithTier(await env.usdc.getAddress(), 0, BLUE_CHIP);
       const { vault } = await openLoan(env, {
-        asset: env.usdc, principal: E("100000"), deposit: E("5000"), lender: env.lender2, borrower: env.borrower2 });
+        asset: env.usdc, principal: E("100000"), deposit: E("12500"), lender: env.lender2, borrower: env.borrower2 });
       await expect(vault.connect(env.borrower2).swap(env.wst.getAddress(), E("95000"), 1n, FEE))
         .to.be.revertedWith("No approved pool for this pair");
     });
@@ -442,17 +459,17 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
     it("OPERATOR RULE: if a cross-pair pool were approved, the contracts would allow it", async function () {
       // This test passes when the hazard is REAL. Tiers belong to assets, not
       // pairs: approving wstETH/USDC would let a USDC loan hold wstETH (~60%
-      // volatility against USDC) with a deposit sized for 5%. Only the
+      // volatility against USDC) with a deposit sized for 12.5%. Only the
       // operator's pool approvals prevent it.
       const env = await loadFixture(deployStack);
       await env.registry.addAssetWithTier(await env.usdc.getAddress(), 0, BLUE_CHIP);
       await env.registry.setMinPoolLiquidity(await env.wst.getAddress(), await env.usdc.getAddress(), 10n ** 23n);
       await env.registry.setPoolFeeTier(await env.wst.getAddress(), await env.usdc.getAddress(), FEE);
       const { vault } = await openLoan(env, {
-        asset: env.usdc, principal: E("100000"), deposit: E("5000"), lender: env.lender2, borrower: env.borrower2 });
+        asset: env.usdc, principal: E("100000"), deposit: E("12500"), lender: env.lender2, borrower: env.borrower2 });
       await vault.connect(env.borrower2).swap(env.wst.getAddress(), E("95000"), 1n, FEE);
       expect(await vault.isHeld(await env.wst.getAddress())).to.equal(true);
-      console.log("      [confirmed: the safety of the 5% tier rests on approving matched-pair pools only]");
+      console.log("      [confirmed: the safety of the matched-pair tier rests on approving matched-pair pools only]");
     });
 
     it("OPERATOR RULE: one draw is capped at 5% of the reserve, so size the reserve to the largest loan", async function () {
@@ -460,9 +477,9 @@ describe("Matched-pair carry: a WETH loan holding wstETH, on today's audited con
       // Shrink the reserve to 100 WETH (+ premiums) through the timelocked withdrawal.
       await env.ipool.queueAdminWithdraw(await env.weth.getAddress(), env.operator.address, E("900"));
       await env.ipool.adminWithdraw(await env.weth.getAddress(), env.operator.address, E("900"));
-      const r = await runQuarter(env, 0.08);
+      const r = await runQuarter(env, 0.15);
       const shareBps = await env.ipool.maxDrawShareBps();
-      console.log(`      [8% discount, 100 WETH reserve: draw ${f2(r.draw)} WETH (cap ${Number(shareBps) / 100}% of reserve), ` +
+      console.log(`      [15% discount, 100 WETH reserve: draw ${f2(r.draw)} WETH (cap ${Number(shareBps) / 100}% of reserve), ` +
                   `lender receives ${f2(r.lender)} of ${f2(P)} principal]`);
       expect(r.draw).to.be.lessThan(P - r.returned);
       expect(r.lender).to.be.lessThan(P);

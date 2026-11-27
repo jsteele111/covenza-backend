@@ -6,8 +6,11 @@
  * Robinhood Chain build, and every one of them is in the plan:
  *
  *   - Only WETH and wstETH are listed. The "Matched pair" tier occupies the
- *     Blue chip slot: 5% volatility, 5% minimum deposit, 120-day maximum
- *     term, 100% exposure cap, 0.25% a year premium. Approving any cross pair
+ *     Blue chip slot: 5% volatility, 12.5% minimum deposit, 120-day maximum
+ *     term, 100% exposure cap, 0.25% a year premium. The minimum deposit was
+ *     5%; it is 12.5% since the S6 insurance rerun (27 Nov 2026,
+ *     scripts/model-carry-insurance.js): at 5% the premium did not cover a
+ *     2022-style 7% depeg, at 12.5% it covers that and a 12% depeg. Approving any cross pair
  *     would make that tier unsafe (test/MatchedPairCarry.test.js, check 4).
  *   - Standard and Speculative get the approved launch values. Nothing is
  *     listed at those tiers, but contract defaults must never go live.
@@ -85,7 +88,7 @@ const MIN_DEPTH_SHARE = 4n;                // decision 2: minimum = in-range dep
 
 // Tier slots (AssetRegistry.RiskTier): [assumedVolBps, minDepositBps, maxTermSeconds, maxExposureBps, premiumBps]
 const TIERS = [
-  { slot: 0, name: "Matched pair (Blue chip slot)", cfg: [500, 500, 120 * 86400, 10000, 25] },
+  { slot: 0, name: "Matched pair (Blue chip slot)", cfg: [500, 1250, 120 * 86400, 10000, 25] },   // 12.5% minimum deposit (S6)
   { slot: 1, name: "Standard (launch values)",       cfg: [10000, 2000, 7 * 86400, 5000, 250] },
   { slot: 2, name: "Speculative (launch values)",    cfg: [20000, 4000, 86400, 2500, 100] },
 ];
@@ -277,7 +280,7 @@ async function deployCarry(o) {
     disclosures: isProduction(network) ? [
       "Outage detection is OFF on Ethereum by design: Ethereum has no single block producer, so there is no sequencer outage to detect. " +
       "The audit's M-06 fix review assumed detection is on in production; that assumption does not apply to this deployment.",
-      "The 5% matched-pair tier is safe only while matched-pair pools alone are approved and the protection reserve is at least twice the largest open loan.",
+      "The matched-pair tier (5% volatility, 12.5% minimum deposit) is safe only while matched-pair pools alone are approved and the protection reserve is at least twice the largest open loan.",
     ] : ["TEST NETWORK: test tokens and settings only."],
     deployedAt: new Date().toISOString(),
   };

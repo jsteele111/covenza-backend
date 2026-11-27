@@ -179,16 +179,17 @@ async function expectRejects(promise, re) {
     await d.reserve.fund(ETHEREUM.weth, E("500"));
     expect(await d.reserve.reserveOf(ETHEREUM.weth)).to.equal(E("500"));
 
-    // A 500 WETH, 90-day loan at 2% with the 5% deposit (decision 3's maximum).
+    // A 500 WETH, 90-day loan at 2% with the 12.5% minimum deposit (S6), at decision 3's maximum size.
     const P = E("500");
     await weth.connect(lender).deposit({ value: P });
     await weth.connect(lender).approve(await d.factory.getAddress(), P);
-    expect(await d.factory.quoteMinimumDeposit(P, 0, 90, false)).to.equal(E("25"));
-    await d.factory.connect(lender).deployVaultWithTier(ETHEREUM.weth, borrower.address, P, 200, 90, false, E("25"), ethers.ZeroAddress, 0);
+    const DEP = E("62.5");
+    expect(await d.factory.quoteMinimumDeposit(P, 0, 90, false)).to.equal(DEP);
+    await d.factory.connect(lender).deployVaultWithTier(ETHEREUM.weth, borrower.address, P, 200, 90, false, DEP, ethers.ZeroAddress, 0);
     const vault = await ethers.getContractAt("Vault", await d.factory.allVaults(0));
     const premium = await vault.insurancePremium();
-    await weth.connect(borrower).deposit({ value: E("25") + premium });
-    await weth.connect(borrower).approve(await vault.getAddress(), E("25") + premium);
+    await weth.connect(borrower).deposit({ value: DEP + premium });
+    await weth.connect(borrower).approve(await vault.getAddress(), DEP + premium);
     await vault.connect(borrower).payDeposit();
     await vault.connect(borrower).swap(ETHEREUM.wstETH, P, 1n, ETHEREUM.poolFee);
     expect(await vault.isHeld(ETHEREUM.wstETH)).to.equal(true);
