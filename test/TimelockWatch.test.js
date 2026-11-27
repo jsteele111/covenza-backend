@@ -179,6 +179,55 @@ describe("timelock-watch.js (security review S4): alerts on admin announcements 
     fs.unlinkSync(sp);
   });
 
+  it("copes with an RPC that searches only 10 blocks at a time (Alchemy's free plan)", async function () {
+    const searches = [];
+    const limited = new Proxy(ethers.provider, {
+      get(target, prop) {
+        if (prop === "getLogs") {
+          return async (f) => {
+            searches.push(f.toBlock - f.fromBlock + 1);
+            if (f.toBlock - f.fromBlock + 1 > 10) throw new Error("Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range.");
+            return target.getLogs(f);
+          };
+        }
+        const v = target[prop];
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    // An announcement our scripts record, then a stretch of empty blocks so it is beyond a 3,000-block look-back.
+    await sendOrQueue(d.reserve, "setDrawCapBps", [1500], { network: NET, label: "draw cap to 15%" });
+    await mine(4000);
+    const sp = statePath + ".limited";
+    const out = [];
+    const w = createWatcher({ provider: limited, record, network: NET, statePath: sp, send: async (t) => { out.push(t); } });
+    expect(await w.tick()).to.equal(true);
+    expect(out).to.have.length(1);
+    expect(out[0]).to.match(/This RPC searches only 10 blocks at a time, so the look-back covers blocks \d+ to \d+/);
+    expect(out[0]).to.match(/1 announcement\(s\) pending:\n• InsurancePool: draw cap to 15%: setDrawCapBps\(newBps 1500 \(15%\)\)/);
+    expect(searches.filter((n) => n > 10).length).to.be.lessThan(5);    // it learnt the limit quickly
+    expect(searches.length).to.be.at.most(310);                          // and kept the look-back short
+
+    // From then on, new events are still seen, ten blocks at a time.
+    await d.reserve.queueAdminWithdraw(record.tokens.WETH, outsider.address, E("1"));
+    await w.tick();
+    expect(out.some((x) => /🚨 ANNOUNCED, NOT IN OUR SCRIPTS' RECORD on InsurancePool: adminWithdraw/.test(x))).to.equal(true);
+    fs.unlinkSync(sp);
+  });
+
+  it("prints why a check failed, so a single run (--once) is never silent", async function () {
+    const printed = [];
+    const broken = new Proxy(ethers.provider, {
+      get(target, prop) {
+        if (prop === "getBlockNumber") return async () => { throw new Error("could not detect network"); };
+        const v = target[prop];
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const w = createWatcher({ provider: broken, record, network: NET, statePath: statePath + ".broken", send: async () => {}, log: (l) => printed.push(l) });
+    expect(await w.tick()).to.equal(false);
+    expect(printed[0]).to.equal("[check failed 1] could not detect network");
+  });
+
   it("posts to Telegram's sendMessage with the chat id, and only prints when Telegram is not set up", async function () {
     const got = [];
     const server = http.createServer((req, res) => {

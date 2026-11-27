@@ -53,6 +53,8 @@ const LOOKBACK_SECONDS = 16 * DAY;          // a 2-day delay plus the 14-day win
 const REMIND_BEFORE = DAY;
 const ALERT_AFTER_FAILURES = 3;
 const BLOCK_CHUNK = 2000;
+const MIN_CHUNK = 10;
+const FIRST_RUN_BUDGET = 300;          // searches on the first start's look-back
 
 const NETWORKS = {
   sepolia:          { rpcEnv: "SEPOLIA_RPC_URL" },
@@ -208,10 +210,25 @@ function createWatcher(o) {
     };
   }
 
+  // Many RPC plans limit how many blocks one log search may cover (Alchemy's free plan: 10).
+  // On a refusal, search a smaller range, down to 10 blocks, and keep the smaller size.
+  let chunk = BLOCK_CHUNK;
+  async function getLogs(fromBlock, toBlock) {
+    for (;;) {
+      try {
+        return { logs: await o.provider.getLogs({ address: contracts.map((c) => c.address), fromBlock, toBlock }), toBlock };
+      } catch (e) {
+        if (toBlock - fromBlock + 1 <= MIN_CHUNK) throw e;
+        chunk = Math.max(MIN_CHUNK, Math.floor((toBlock - fromBlock + 1) / 5));
+        toBlock = fromBlock + chunk - 1;
+      }
+    }
+  }
+
   async function scan(from, to, s, quiet) {
-    for (let start = from; start <= to; start += BLOCK_CHUNK) {
-      const end = Math.min(to, start + BLOCK_CHUNK - 1);
-      const logs = await o.provider.getLogs({ address: contracts.map((c) => c.address), fromBlock: start, toBlock: end });
+    for (let start = from; start <= to;) {
+      const r = await getLogs(start, Math.min(to, start + chunk - 1));
+      const logs = r.logs, end = r.toBlock;
       for (const lg of logs) {
         const c = byAddress(lg.address);
         let ev;
@@ -239,6 +256,22 @@ function createWatcher(o) {
           await say(`${INSTANT_EVENTS[ev.name] ? "🚨" : "⚙️"} ${c.name}: ${ev.name}(${describeArgs(ev.fragment.inputs, ev.args)}). Not timelocked: already in effect.`);
         }
       }
+      start = end + 1;
+    }
+  }
+
+  /** Announcements our scripts recorded that are still queued on chain (first run). */
+  async function seedFromRecord(s) {
+    for (const p of recordedPending()) {
+      const c = byAddress(p.target);
+      if (!c) continue;
+      const key = `${c.address.toLowerCase()}:${p.id}`;
+      if (s.pending[key]) continue;
+      const k = new ethers.Contract(c.address, ["function queuedAt(bytes32) view returns (uint256)", "function timelockDelay() view returns (uint256)"], o.provider);
+      const q = Number(await k.queuedAt(p.id));
+      if (q === 0) continue;
+      const executableAt = q + Number(await k.timelockDelay());
+      s.pending[key] = { contract: c.name, id: p.id, label: `${p.label}: ${decodeCall(c, p.data)?.text || p.method}`, expected: true, executableAt, lapsesAt: executableAt + EXECUTION_WINDOW, reminded: false };
     }
   }
 
@@ -259,7 +292,24 @@ function createWatcher(o) {
       }
       s = { network: o.network, lastBlock: from - 1, pending: {}, lastDailyAt: now };
     }
-    if (latest > s.lastBlock) await scan(s.lastBlock + 1, latest, s, firstRun);
+    let lookbackNote = "";
+    if (firstRun) {
+      // Find how many blocks this RPC searches at once, then keep the look-back to at most
+      // FIRST_RUN_BUDGET searches, so a restrictive RPC does not hold up the first start for hours.
+      chunk = BLOCK_CHUNK;
+      await getLogs(Math.max(0, latest - BLOCK_CHUNK + 1), latest);
+      const earliest = Math.max(0, latest - chunk * FIRST_RUN_BUDGET + 1);
+      if (s.lastBlock + 1 < earliest) {
+        lookbackNote = `\nThis RPC searches only ${chunk} blocks at a time, so the look-back covers blocks ${earliest} to ${latest}, ` +
+          `not the full 16 days. Announcements our scripts recorded are listed from the record; one made outside our scripts ` +
+          `before block ${earliest} would not be: check the contracts on the block explorer.`;
+        s.lastBlock = earliest - 1;
+      }
+      await scan(s.lastBlock + 1, latest, s, true);
+      await seedFromRecord(s);
+    } else if (latest > s.lastBlock) {
+      await scan(s.lastBlock + 1, latest, s, false);
+    }
     s.lastBlock = latest;
 
     // Reminders and lapses, against chain time.
@@ -280,7 +330,7 @@ function createWatcher(o) {
     const list = pend.map((p) => `• ${p.expected ? "" : "🚨 "}${p.contract}: ${p.label} — executable ${p.executableAt <= now ? "now" : `in ${inHours(p.executableAt - now)}`}`).join("\n");
     if (firstRun) {
       await say(`Started watching ${contracts.map((c) => c.name).join(", ")} from block ${latest}. ` +
-        (pend.length ? `${pend.length} announcement(s) pending:\n${list}` : "No announcements pending."));
+        (pend.length ? `${pend.length} announcement(s) pending:\n${list}` : "No announcements pending.") + lookbackNote);
     } else if (now - s.lastDailyAt >= DAY) {
       s.lastDailyAt = now;
       await say(`Still watching, block ${latest}. ` + (pend.length ? `${pend.length} announcement(s) pending:\n${list}` : "No announcements pending."));
@@ -299,6 +349,7 @@ function createWatcher(o) {
       return true;
     } catch (e) {
       health.failures++;
+      (o.log || console.error)(`[check failed ${health.failures}] ${e.shortMessage || e.message}`);
       if (health.failures === ALERT_AFTER_FAILURES) {
         await say(`⚠️ ${health.failures} checks failed in a row. Announcements are NOT being watched until this clears. Last error: ${e.shortMessage || e.message}`);
       }
