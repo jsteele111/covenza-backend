@@ -9,7 +9,7 @@
  * announcement, and only if someone notices it in time.
  *
  * WHAT IT ALERTS ON (asset registry, protection reserve, identity registry,
- * vault factory):
+ * vault factory, and the price router once one is deployed):
  *   - every timelock ANNOUNCEMENT, cancellation and execution, described in
  *     plain words where it can be decoded, with when it becomes executable;
  *   - 🚨 an announcement that is NOT in our scripts' record
@@ -69,6 +69,7 @@ const WATCHED = [
   ["insurancePool", "InsurancePool"],
   ["kycRegistry", "KYCRegistry"],
   ["vaultFactory", "VaultFactory"],
+  ["priceRouter", "PriceRouter"],     // aggregator build (NOT AUDITED), once deployed
 ];
 
 // Events that are NOT timelocked but change who controls what, or the risk settings.
@@ -86,6 +87,8 @@ const INSTANT_EVENTS = {
   RequiredClaimsUpdated: false, ManualGrant: false, ReferrerApprovalUpdated: false,
   ProtocolFeeRateUpdated: false, ReferrerShareUpdated: false, MinimumFeeUpdated: false,
   InsuranceSkimRateUpdated: false, MaxMandateDurationUpdated: false,
+  // PriceRouter: a new or changed price source decides every trade and settlement price.
+  TokenSourceSet: true, PairSourceSet: true, MaxPositionSet: false,
 };
 
 const SAFE_IFACE = new ethers.Interface([
@@ -101,10 +104,18 @@ function loadAbi(name, artifactsDir) {
 }
 
 /** Plain-words rendering of a call or event's arguments. */
+/** A struct argument (an ethers Result) as {field value, ...}. */
+function describeStruct(v) {
+  const o = v.toObject(true);
+  const show = (x) => (x && typeof x === "object" ? `{${Object.entries(x).map(([k, y]) => `${k} ${show(y)}`).join(", ")}}` : String(x));
+  return show(o);
+}
+
 function describeArgs(fragmentInputs, values) {
   return fragmentInputs.map((inp, i) => {
     const v = values[i];
     const name = inp.name.replace(/^_/, "");
+    if (v && typeof v.toObject === "function") return `${name} ${describeStruct(v)}`;
     if (typeof v === "bigint" && /amount|principal/i.test(name) && v >= 10n ** 12n) {
       return `${name} ${ethers.formatUnits(v, 18)} (raw ${v})`;
     }

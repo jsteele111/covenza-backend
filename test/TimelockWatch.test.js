@@ -228,6 +228,32 @@ describe("timelock-watch.js (security review S4): alerts on admin announcements 
     expect(printed[0]).to.equal("[check failed 1] could not detect network");
   });
 
+  it("watches a PriceRouter too: a first source (🚨, in effect at once) and a recorded change, decoded field by field", async function () {
+    const PR = await ethers.getContractFactory("PriceRouter", { libraries: { UniswapTwap: record.uniswapTwapLibrary } });
+    const router = await PR.deploy(deployer.address, record.assetRegistry, DELAY);
+    const Feed = await ethers.getContractFactory("MockChainlinkFeed");
+    const ethUsd = await Feed.deploy(8, 3000n * 10n ** 8n);
+    const withRouter = { ...record, priceRouter: await router.getAddress() };
+    const sp = statePath + ".router";
+    const out = [];
+    const w = createWatcher({ provider: ethers.provider, record: withRouter, network: NET, statePath: sp, send: async (t) => { out.push(t); } });
+    await w.poll();                                                    // first run: summary only
+    expect(out[0]).to.match(/Started watching AssetRegistry, InsurancePool, KYCRegistry, VaultFactory, PriceRouter/);
+
+    const src = (age) => ({ fixedOne: false, usd: { feed: ethUsd.target, maxAge: age, minAnswer: 0, maxAnswer: 0 }, checkToken: ethers.ZeroAddress, checkGapBps: 0 });
+    await router.setTokenSource(record.tokens.WETH, src(3600));        // first setting: immediate
+    await w.poll();
+    expect(out.some((x) => /🚨 PriceRouter: TokenSourceSet\(token 0x.*feed 0x/.test(x))).to.equal(true);
+
+    await sendOrQueue(router, "setTokenSource", [record.tokens.WETH, src(7200)], { network: NET, label: "WETH feed age limit to 2 hours" });
+    const n = out.length;
+    await w.poll();
+    const m = out.slice(n);
+    expect(m).to.have.length(1);
+    expect(m[0]).to.match(/📣 Announced on PriceRouter: WETH feed age limit to 2 hours: setTokenSource\(token 0x[0-9a-fA-F]{40}, s \{fixedOne false, usd \{feed 0x[0-9a-fA-F]{40}, maxAge 7200/);
+    fs.unlinkSync(sp);
+  });
+
   it("posts to Telegram's sendMessage with the chat id, and only prints when Telegram is not set up", async function () {
     const got = [];
     const server = http.createServer((req, res) => {
