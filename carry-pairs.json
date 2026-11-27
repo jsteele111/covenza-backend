@@ -1,0 +1,10 @@
+{
+  "_comment": "Approved matched pairs for carry deployments, read by scripts/check-carry-config.js (security review S3). Token names refer to the 'tokens' entry of the network's record in deployed-addresses.json. Changing this list does not change the chain: the operator must also list or remove the tokens and approve or replace the pools, through the timelock where the contracts require it.",
+  "limits": {
+    "reserveToLargestLoan": 2,
+    "openCarryToReserve": 10
+  },
+  "pairs": [
+    { "loanToken": "WETH", "heldToken": "wstETH", "fee": 100, "matchedPairTierSlot": 0 }
+  ]
+}
