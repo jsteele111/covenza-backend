@@ -29,6 +29,12 @@ interface IERC20Decimals {
     function decimals() external view returns (uint8);
 }
 
+/// @dev Robinhood Stock Token reads (ERC-8056 scaled UI, plus the issuer's oracle pause flag).
+interface IStockToken {
+    function oraclePaused() external view returns (bool);
+    function effectiveAt() external view returns (uint256);
+}
+
 /**
  * @title PriceRouter  (NOT AUDITED — aggregator build step 2)
  * @notice The reference price RoutedVault checks every trade, valuation and
@@ -78,8 +84,19 @@ interface IERC20Decimals {
  * new purchases of a token, remove it from the AssetRegistry (immediate); the
  * router has no pause, because an unreadable price also blocks settlement.
  *
- * Robinhood Chain's Stock Token rules (oracle pause, multiplier, market
- * hours) are step 2b and not in this contract yet.
+ * ROBINHOOD STOCK TOKENS (step 2b, decisions of 28 Nov 2026). A token
+ * marked as a Stock Token is priced from its own Chainlink feed, which
+ * already includes the corporate-action multiplier (never applied again), and
+ * is also unreadable:
+ *   - while the issuer's oraclePaused() flag is set (advisory per Robinhood,
+ *     so the feed's age limit stays the main guard);
+ *   - from 1 hour before a scheduled multiplier change (effectiveAt) until
+ *     the feed has published a price after it, so price and multiplier can
+ *     never be out of step;
+ *   - once its feed is older than its age limit. Stock feeds stop updating
+ *     while the market is closed, so an 8-hour limit (set per token; measured
+ *     on mainnet: ordinary weekday gaps up to 6 h, a holiday 1 day, a weekend
+ *     2 days) is how "market closed" is detected, with no calendar to keep.
  */
 contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
 
@@ -95,6 +112,7 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
         Feed    usd;         // the token's USD feed (unused when fixedOne)
         address checkToken;  // market check against this token's approved pool; 0 = none
         uint16  checkGapBps; // largest allowed gap for the market check
+        bool    stockToken;  // a Robinhood Stock Token: honour its oracle pause and multiplier schedule
     }
 
     struct PairSource {
@@ -106,6 +124,8 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
 
     uint16 public constant MAX_GAP_BPS = 1000;     // 10%: a wider "check" checks nothing
     uint32 public constant MAX_FEED_AGE = 2 days;
+    /// @notice A Stock Token is unreadable from this long before a scheduled multiplier change.
+    uint256 public constant MULTIPLIER_GUARD = 1 hours;
 
     IRegistryForPrices public immutable registry;
 
@@ -121,7 +141,7 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
     /// @notice USD (1e18) size cap per token; 0 = no cap.
     mapping(address => uint256) public maxPositionUsd;
 
-    event TokenSourceSet(address indexed token, bool fixedOne, address feed, address checkToken, uint16 checkGapBps);
+    event TokenSourceSet(address indexed token, bool fixedOne, address feed, address checkToken, uint16 checkGapBps, bool stockToken);
     event PairSourceSet(address indexed base, address indexed quote, address checkFeed, address rate, uint16 gapBps);
     event MaxPositionSet(address indexed token, uint256 previousUsd, uint256 newUsd);
 
@@ -150,6 +170,11 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
         } else {
             _validateFeed(s.usd);
         }
+        if (s.stockToken) {
+            require(!s.fixedOne, "A Stock Token needs its feed");
+            try IStockToken(token).oraclePaused() returns (bool) {} catch { revert("Not a Stock Token"); }
+            try IStockToken(token).effectiveAt() returns (uint256) {} catch { revert("Not a Stock Token"); }
+        }
         if (s.checkToken != address(0)) {
             require(s.checkGapBps > 0, "A market check needs a gap");
             require(s.checkToken.code.length > 0, "Check token has no code");
@@ -161,7 +186,7 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
         _decimals[token] = IERC20Decimals(token).decimals();
         if (!s.fixedOne) { _feedDecimals[s.usd.feed] = IChainlinkFeed(s.usd.feed).decimals(); }
         if (s.checkToken != address(0)) { _decimals[s.checkToken] = IERC20Decimals(s.checkToken).decimals(); }
-        emit TokenSourceSet(token, s.fixedOne, s.usd.feed, s.checkToken, s.checkGapBps);
+        emit TokenSourceSet(token, s.fixedOne, s.usd.feed, s.checkToken, s.checkGapBps, s.stockToken);
     }
 
     /// @notice Prices the matched pair (base, quote) directly. First setting immediate; later changes timelocked.
@@ -263,17 +288,22 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
 
     /// @dev A Chainlink answer scaled to 1e18, or ok = false if any check fails.
     function _readFeed(Feed memory f) private view returns (bool ok, uint256 price) {
+        (ok, price, ) = _readFeedAt(f);
+    }
+
+    /// @dev As _readFeed, also returning when the answer was published.
+    function _readFeedAt(Feed memory f) private view returns (bool ok, uint256 price, uint256 at) {
         try IChainlinkFeed(f.feed).latestRoundData() returns (uint80 roundId, int256 answer, uint256, uint256 updatedAt, uint80 answeredInRound) {
-            if (answer <= 0 || updatedAt == 0 || answeredInRound < roundId) { return (false, 0); }
-            if (updatedAt > block.timestamp || block.timestamp - updatedAt > f.maxAge) { return (false, 0); }
-            if (answer <= int256(f.minAnswer)) { return (false, 0); }
-            if (f.maxAnswer != 0 && answer >= int256(f.maxAnswer)) { return (false, 0); }
+            if (answer <= 0 || updatedAt == 0 || answeredInRound < roundId) { return (false, 0, 0); }
+            if (updatedAt > block.timestamp || block.timestamp - updatedAt > f.maxAge) { return (false, 0, 0); }
+            if (answer <= int256(f.minAnswer)) { return (false, 0, 0); }
+            if (f.maxAnswer != 0 && answer >= int256(f.maxAnswer)) { return (false, 0, 0); }
             uint8 d = _feedDecimals[f.feed];
             uint256 a = uint256(answer);
             price = d <= 18 ? a * 10 ** (18 - d) : a / 10 ** (d - 18);
-            return (price > 0, price);
+            return (price > 0, price, updatedAt);
         } catch {
-            return (false, 0);
+            return (false, 0, 0);
         }
     }
 
@@ -301,6 +331,19 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
     function _within(uint256 a, uint256 b, uint16 gapBps) private pure returns (bool) {
         uint256 diff = a > b ? a - b : b - a;
         return diff * 10_000 <= uint256(gapBps) * b;
+    }
+
+    /// @dev The Stock Token's own state: not paused, and no multiplier change near or since the price.
+    function _stockTokenReadable(address token, uint256 priceAt) private view returns (bool) {
+        try IStockToken(token).oraclePaused() returns (bool paused) {
+            if (paused) { return false; }
+        } catch { return false; }
+        try IStockToken(token).effectiveAt() returns (uint256 eff) {
+            // Unreadable from MULTIPLIER_GUARD before a scheduled change until the feed
+            // has published a price after it. A past change the feed has caught up with passes.
+            if (eff != 0 && block.timestamp + MULTIPLIER_GUARD >= eff && priceAt <= eff) { return false; }
+        } catch { return false; }
+        return true;
     }
 
     /// @dev Matched pair: pool average, cross-checked against the market feed (times the rate).
@@ -351,8 +394,10 @@ contract PriceRouter is IPriceRouter, OperatorControlled, Timelocked {
         if (s.fixedOne) {
             p = 1e18;
         } else {
-            (ok, p) = _readFeed(s.usd);
+            uint256 at;
+            (ok, p, at) = _readFeedAt(s.usd);
             if (!ok) { return (false, 0); }
+            if (s.stockToken && !_stockTokenReadable(token, at)) { return (false, 0); }
         }
         if (s.checkToken == address(0)) { return (true, p); }
 

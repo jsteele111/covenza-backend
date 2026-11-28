@@ -71,9 +71,9 @@ describe("PriceRouter (aggregator build step 2, NOT AUDITED)", function () {
     rate = await (await ethers.getContractFactory("MockRateSource")).deploy(E("1.25"));   // stEthPerToken
 
     router = await deployRouter();
-    await router.setTokenSource(await weth.getAddress(), { fixedOne: false, usd: feed(await ethUsd.getAddress()), checkToken: ethers.ZeroAddress, checkGapBps: 0 });
-    await router.setTokenSource(await usd6.getAddress(), { fixedOne: false, usd: feed(await usdUsd.getAddress(), 3600, 0n, 0n), checkToken: ethers.ZeroAddress, checkGapBps: 0 });
-    await router.setTokenSource(await wst.getAddress(), { fixedOne: false, usd: feed(await wstUsd.getAddress()), checkToken: await weth.getAddress(), checkGapBps: 300 });
+    await router.setTokenSource(await weth.getAddress(), { fixedOne: false, usd: feed(await ethUsd.getAddress()), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
+    await router.setTokenSource(await usd6.getAddress(), { fixedOne: false, usd: feed(await usdUsd.getAddress(), 3600, 0n, 0n), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
+    await router.setTokenSource(await wst.getAddress(), { fixedOne: false, usd: feed(await wstUsd.getAddress()), checkToken: await weth.getAddress(), checkGapBps: 300, stockToken: false });
     await router.setPairSource(await wst.getAddress(), await weth.getAddress(),
       { check: feed(await stEthEth.getAddress(), DAY), rate: await rate.getAddress(), rateSelector: SEL, gapBps: 50 });
   });
@@ -179,8 +179,8 @@ describe("PriceRouter (aggregator build step 2, NOT AUDITED)", function () {
 
     it("refuses an answer at the feed's recorded bounds (a feed stuck at a bound reports the bound, not the price)", async function () {
       const r2 = await deployRouter();
-      await r2.setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(ethUsd), 3600, 100n * 10n ** 8n, 10000n * 10n ** 8n), checkToken: ethers.ZeroAddress, checkGapBps: 0 });
-      await r2.setTokenSource(await A(usd6), { fixedOne: false, usd: feed(await A(usdUsd)), checkToken: ethers.ZeroAddress, checkGapBps: 0 });
+      await r2.setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(ethUsd), 3600, 100n * 10n ** 8n, 10000n * 10n ** 8n), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
+      await r2.setTokenSource(await A(usd6), { fixedOne: false, usd: feed(await A(usdUsd)), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
       expect((await r2.quote(await A(weth), await A(usd6), E("1")))[0]).to.equal(true);
       await ethUsd.setAnswer(100n * 10n ** 8n);
       expect((await r2.quote(await A(weth), await A(usd6), E("1")))[0]).to.equal(false);
@@ -205,8 +205,8 @@ describe("PriceRouter (aggregator build step 2, NOT AUDITED)", function () {
       // The pool prices 1 twstETH at ~1.1625 tWETH, so a tWETH feed of $0.86 makes the market ~$1.00.
       const fx = await Feed.deploy(8, 86000000n);
       const r2 = await deployRouter();
-      await r2.setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(fx)), checkToken: ethers.ZeroAddress, checkGapBps: 0 });
-      await r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: await A(weth), checkGapBps: 200 });
+      await r2.setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(fx)), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
+      await r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: await A(weth), checkGapBps: 200, stockToken: false });
       let [ok, p] = await r2.usdPrice(await A(wst));
       expect(ok).to.equal(true);
       expect(p).to.equal(E("1"));
@@ -218,11 +218,77 @@ describe("PriceRouter (aggregator build step 2, NOT AUDITED)", function () {
 
     it("refuses to set a $1 rule without a market check, or checked against another $1 token", async function () {
       const r2 = await deployRouter();
-      await expect(r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: ethers.ZeroAddress, checkGapBps: 200 }))
+      await expect(r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: ethers.ZeroAddress, checkGapBps: 200, stockToken: false }))
         .to.be.revertedWith("A $1 token needs a market check");
-      await r2.setTokenSource(await A(weth), { fixedOne: true, usd: noFeed, checkToken: await A(usd6), checkGapBps: 200 });
-      await r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: await A(weth), checkGapBps: 200 });
+      await r2.setTokenSource(await A(weth), { fixedOne: true, usd: noFeed, checkToken: await A(usd6), checkGapBps: 200, stockToken: false });
+      await r2.setTokenSource(await A(wst), { fixedOne: true, usd: noFeed, checkToken: await A(weth), checkGapBps: 200, stockToken: false });
       expect((await r2.usdPrice(await A(wst)))[0]).to.equal(false);
+    });
+  });
+
+  describe("Robinhood Stock Tokens (step 2b): oracle pause, multiplier schedule, 8-hour limit", function () {
+    const H = 3600;
+    let stock, stockFeed, r3;
+    const stockSrc = (f) => ({ fixedOne: false, usd: feed(f, 8 * H), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: true });
+    const readable = async () => (await r3.quote(await A(stock), await A(usd6), E("1")))[0];
+
+    before(async function () {
+      stock = await (await ethers.getContractFactory("MockStockToken")).deploy("NVIDIA (test)", "NVDA");
+      stockFeed = await Feed.deploy(8, 150n * 10n ** 8n);
+      r3 = await deployRouter();
+      await r3.setTokenSource(await A(usd6), { fixedOne: false, usd: feed(await A(usdUsd), 2 * DAY), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
+      await r3.setTokenSource(await A(stock), stockSrc(await A(stockFeed)));
+    });
+
+    const fresh = async () => { await stockFeed.setAnswer(await stockFeed.answer()); await usdUsd.setAnswer(await usdUsd.answer()); };
+
+    it("prices a Stock Token from its own feed, multiplier already included: 1 NVDA = 150 tUSD", async function () {
+      await fresh();
+      const [ok, out] = await r3.quote(await A(stock), await A(usd6), E("1"));
+      expect(ok).to.equal(true);
+      expect(out).to.equal(150n * 10n ** 6n);
+    });
+
+    it("is unreadable while the issuer's oraclePaused() flag is set, even though the feed still answers", async function () {
+      await stock.setOraclePaused(true);
+      expect(await readable()).to.equal(false);
+      await stock.setOraclePaused(false);
+      expect(await readable()).to.equal(true);
+    });
+
+    it("a scheduled split: readable until 1 hour before, unreadable through it, readable again once the feed has priced after it", async function () {
+      await fresh();
+      const at = (await time.latest()) + 3 * H;
+      await stock.stageMultiplier(E("10"), at);                       // a 10-for-1 split
+      expect(await readable(), "3 hours before").to.equal(true);
+      await time.increaseTo(at - H + 60); await fresh();
+      expect(await readable(), "59 minutes before").to.equal(false);
+      await time.increaseTo(at + 600);
+      expect(await stock.uiMultiplier()).to.equal(E("10"));
+      await usdUsd.setAnswer(await usdUsd.answer());
+      expect(await readable(), "after, feed not yet updated").to.equal(false);
+      await stockFeed.setAnswer(150n * 10n ** 8n);                     // the feed publishes after the change
+      expect(await readable(), "after, feed updated").to.equal(true);
+    });
+
+    it("market closed: readable up to 8 hours after the feed's last update, unreadable after (a weekend or a holiday)", async function () {
+      await fresh();
+      await time.increase(8 * H - 120); await usdUsd.setAnswer(await usdUsd.answer());
+      expect(await readable(), "7h58m").to.equal(true);
+      await time.increase(240); await usdUsd.setAnswer(await usdUsd.answer());
+      expect(await readable(), "8h02m").to.equal(false);
+      await time.increase(2 * DAY); await usdUsd.setAnswer(await usdUsd.answer());
+      expect(await readable(), "the weekend").to.equal(false);
+      await fresh();
+      expect(await readable(), "Monday's first update").to.equal(true);
+    });
+
+    it("refuses to mark an ordinary token, or a $1 rule, as a Stock Token", async function () {
+      const r4 = await deployRouter();
+      await expect(r4.setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(ethUsd)), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: true }))
+        .to.be.revertedWith("Not a Stock Token");
+      await expect(r4.setTokenSource(await A(stock), { fixedOne: true, usd: noFeed, checkToken: await A(weth), checkGapBps: 200, stockToken: true }))
+        .to.be.revertedWith("A Stock Token needs its feed");
     });
   });
 
@@ -266,7 +332,7 @@ describe("PriceRouter (aggregator build step 2, NOT AUDITED)", function () {
   describe("Settings", function () {
     it("only the operator may change anything", async function () {
       await expect(router.connect(other).setMaxPositionUsd(await A(wst), 1n)).to.be.reverted;
-      await expect(router.connect(other).setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(ethUsd)), checkToken: ethers.ZeroAddress, checkGapBps: 0 })).to.be.reverted;
+      await expect(router.connect(other).setTokenSource(await A(weth), { fixedOne: false, usd: feed(await A(ethUsd)), checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false })).to.be.reverted;
     });
 
     it("changing a source waits on the timelock in both directions, bound to the exact new settings", async function () {

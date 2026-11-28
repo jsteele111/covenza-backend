@@ -240,7 +240,7 @@ describe("timelock-watch.js (security review S4): alerts on admin announcements 
     await w.poll();                                                    // first run: summary only
     expect(out[0]).to.match(/Started watching AssetRegistry, InsurancePool, KYCRegistry, VaultFactory, PriceRouter/);
 
-    const src = (age) => ({ fixedOne: false, usd: { feed: ethUsd.target, maxAge: age, minAnswer: 0, maxAnswer: 0 }, checkToken: ethers.ZeroAddress, checkGapBps: 0 });
+    const src = (age) => ({ fixedOne: false, usd: { feed: ethUsd.target, maxAge: age, minAnswer: 0, maxAnswer: 0 }, checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
     await router.setTokenSource(record.tokens.WETH, src(3600));        // first setting: immediate
     await w.poll();
     expect(out.some((x) => /🚨 PriceRouter: TokenSourceSet\(token 0x.*feed 0x/.test(x))).to.equal(true);

@@ -74,7 +74,7 @@ async function bounds(addr) {
     const [min2, max2] = await bounds(STETH_ETH);
     report.push(`Feed bounds read from the aggregators: ETH/USD ${min1}..${max1}; stETH/ETH ${min2}..${max2}`);
     // Age limits: the feed's heartbeat plus a margin, and room for the test's own time travel.
-    await router.setTokenSource(ETHEREUM.weth, { fixedOne: false, usd: { feed: ETH_USD, maxAge: 2 * 3600, minAnswer: min1, maxAnswer: max1 }, checkToken: ethers.ZeroAddress, checkGapBps: 0 });
+    await router.setTokenSource(ETHEREUM.weth, { fixedOne: false, usd: { feed: ETH_USD, maxAge: 2 * 3600, minAnswer: min1, maxAnswer: max1 }, checkToken: ethers.ZeroAddress, checkGapBps: 0, stockToken: false });
     await router.setPairSource(ETHEREUM.wstETH, ETHEREUM.weth, {
       check: { feed: STETH_ETH, maxAge: 86400 + 3600, minAnswer: min2, maxAnswer: max2 },
       rate: ETHEREUM.wstETH, rateSelector: ethers.id("stEthPerToken()").slice(0, 10), gapBps: 50,
