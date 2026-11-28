@@ -21,8 +21,8 @@
  *   AssetRegistry -> protection reserve (InsurancePool) -> UniswapTwap library
  *   -> PriceRouter -> SwapExecutor (only vaults registered with THIS reserve
  *   may call it) -> RoutedVault template (router and executor fixed into its
- *   code) -> VaultFactory (the audited factory, unchanged, given the routed
- *   template).
+ *   code) -> RoutedVaultLens (read-only, for the website) -> VaultFactory
+ *   (the audited factory, unchanged, given the routed template).
  *
  * SETTINGS. The registry gets the same matched-pair settings as the carry
  * deployment (deploy-ethereum-carry.js): WETH and wstETH only, the 12.5%
@@ -280,7 +280,10 @@ async function deployRouted(o) {
   const factory = await (await ethers.getContractFactory("VaultFactory", deployer)).deploy(
     kycAddr, await registry.getAddress(), await reserve.getAddress(), o.treasury, await template.getAddress(), delay);
   await factory.waitForDeployment();
+  const lens = await (await ethers.getContractFactory("RoutedVaultLens", deployer)).deploy();
+  await lens.waitForDeployment();
   log(`RoutedVault     ${await template.getAddress()}  (template, never initialised)`);
+  log(`RoutedVaultLens ${await lens.getAddress()}  (read-only, for the website)`);
   log(`VaultFactory    ${await factory.getAddress()}  (the audited factory, routed template)`);
   if (o.protocolFeeBps !== undefined) {
     await (await factory.setProtocolFeeRateBps(o.protocolFeeBps)).wait();
@@ -337,6 +340,7 @@ async function deployRouted(o) {
     swapExecutor: await executor.getAddress(),
     vaultFactory: factoryAddr,
     vaultImplementation: await template.getAddress(),
+    vaultLens: await lens.getAddress(),
     uniswapTwapLibrary: await twapLib.getAddress(),
     treasury: o.treasury,
     intendedOperatorSafe: o.operatorSafe || null,
@@ -377,7 +381,7 @@ async function deployRouted(o) {
   log("  - Hand control to the Safes: transfer-control.js does NOT yet cover the routed contracts (follow-up).");
   log("-".repeat(70));
 
-  return { registry, reserve, twapLib, router, executor, template, factory, kycRegistry: kycAddr, poolAddr, minLiquidity, named };
+  return { registry, reserve, twapLib, router, executor, template, lens, factory, kycRegistry: kycAddr, poolAddr, minLiquidity, named };
 }
 
 async function main() {

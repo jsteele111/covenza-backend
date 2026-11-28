@@ -141,7 +141,7 @@ describe("Routed product: deploy-routed.js and whole loans (step 4a, NOT AUDITED
     stEthEth = await Feed.deploy(18, E("1"));
     rate = await (await ethers.getContractFactory("MockRateSource")).deploy(E("1.25"));
     agg = await (await ethers.getContractFactory("MockAggregator")).deploy();
-    await agg.setRate(8, 10);                          // 1 WETH -> 0.8 wstETH, the pool's price without its fee
+    await agg.setRate(801, 1000);                      // 1 WETH -> 0.801 wstETH: 0.1% better than the pool, whatever the run's timing
     await wst.mint(await agg.getAddress(), E("100000"));
 
     // "The carry product's" identity registry, to show it is shared, not copied.
@@ -221,7 +221,7 @@ describe("Routed product: deploy-routed.js and whole loans (step 4a, NOT AUDITED
     });
 
     it("writes the record under routed, with the carry record's key names, the audit status and the aggregator", async function () {
-      for (const k of ["assetRegistry", "insurancePool", "vaultFactory", "priceRouter", "swapExecutor", "kycRegistry", "vaultImplementation"]) {
+      for (const k of ["assetRegistry", "insurancePool", "vaultFactory", "priceRouter", "swapExecutor", "kycRegistry", "vaultImplementation", "vaultLens"]) {
         expect(ethers.isAddress(record[k]), k).to.equal(true);
       }
       expect(record.tokens).to.deep.equal({ WETH: W, wstETH: T });
@@ -267,13 +267,13 @@ describe("Routed product: deploy-routed.js and whole loans (step 4a, NOT AUDITED
     it("normal quarter: buys through the approved aggregator, settles through the fallback pool, lender paid in full", async function () {
       const { vault } = await openLoan();
       expect(await d.reserve.isRegisteredVault(await vault.getAddress())).to.equal(true);
-      // The aggregator pays slightly better than the pool, so buying with the whole
+      // The aggregator pays 0.1% better than the pool, so buying with the whole
       // principal would value the holding just over 100% of it: the exposure budget
       // refuses that, as it should. 199 WETH stays inside.
       await expect(vault.connect(borrower).swap(T, P, 1n, via(agg, W, T, P))).to.be.revertedWith("Holdings exceed exposure budget");
       await expect(vault.connect(borrower).swap(T, E("199"), 1n, via(agg, W, T, E("199"))))
         .to.emit(vault, "RouteUsed").withArgs(W, T, await agg.getAddress());
-      expect(await vault.heldAmount(T)).to.equal(E("159.2"));
+      expect(await vault.heldAmount(T)).to.equal(E("159.399"));
       await toDeadline(vault);
       await vault.connect(lender).settle([], []);
       const r = await outcome(vault);
