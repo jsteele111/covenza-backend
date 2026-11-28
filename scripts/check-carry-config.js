@@ -25,9 +25,30 @@
  * deploy-ethereum-carry.js) and the approved list in carry-pairs.json.
  * Ends with exit code 1 if any check fails, so a scheduled run can alert.
  *
+ * THE ROUTED PRODUCT (security follow-up to the aggregator build, 28 Nov
+ * 2026). When the record holds a routed deployment (written by
+ * deploy-routed.js under "routed"), checks 1 to 5 run on it too, with its own
+ * registry, reserve and loans, and these are added:
+ *   R1  Separation: its registry, reserve and factory are not the carry
+ *       product's; its reserve is wired to its own factory; the identity
+ *       registry is the shared one.
+ *   R2  Wiring: the template's price router and swap executor are the
+ *       recorded ones; the executor and router read the routed registry; the
+ *       executor takes calls only from vaults registered with the routed
+ *       reserve; and every routed loan is registered with the routed reserve
+ *       and not with the carry reserve (so it can never draw on it).
+ *   R3  Aggregators: each recorded aggregator is approved with exactly the
+ *       recorded spender and functions. (The contract cannot list every
+ *       approved aggregator; one added outside the record is caught by the
+ *       watcher, which raises 🚨 on every approval.)
+ *   R4  Prices: the price sources are the recorded feeds, with the recorded
+ *       0.5% gap; the size cap is not above the recorded one; and the
+ *       held token can be priced now (if not, purchases and settlement wait).
+ *
  * Usage:
  *   npx hardhat run scripts/check-carry-config.js --network mainnet
  *   npx hardhat run scripts/check-carry-config.js --network sepolia
+ *   PRODUCT=carry | routed | all   (default: everything recorded)
  * Other files (PowerShell: set with $env:NAME = "value" before the command):
  *   ADDRESSES_FILE=path\to\deployed-addresses.json  PAIRS_FILE=path\to\carry-pairs.json
  */
@@ -204,6 +225,123 @@ async function checkCarryConfig({ ethers, runner, record, pairsConfig }) {
   return { ok: checks.every((c) => c.ok), checks, exposure };
 }
 
+const ROUTED_FACTORY_ABI = [
+  "function kycRegistry() view returns (address)",
+  "function assetRegistry() view returns (address)",
+  "function insurancePool() view returns (address)",
+  "function vaultImplementation() view returns (address)",
+  "function totalVaults() view returns (uint256)",
+  "function allVaults(uint256) view returns (address)",
+];
+const TEMPLATE_ABI = ["function PRICE_ROUTER() view returns (address)", "function SWAP_EXECUTOR() view returns (address)"];
+const EXECUTOR_ABI = [
+  "function registry() view returns (address)",
+  "function vaults() view returns (address)",
+  "function aggregator(address) view returns (bool approved, address spender, bytes4[] functions)",
+];
+const ROUTER_ABI = [
+  "function registry() view returns (address)",
+  "function maxPositionUsd(address) view returns (uint256)",
+  "function quote(address, address, uint256) view returns (bool ok, uint256 out)",
+  "function tokenSource(address) view returns (tuple(bool fixedOne, tuple(address feed, uint32 maxAge, int192 minAnswer, int192 maxAnswer) usd, address checkToken, uint16 checkGapBps, bool stockToken))",
+  "function pairSource(address, address) view returns (bool set, tuple(tuple(address feed, uint32 maxAge, int192 minAnswer, int192 maxAnswer) check, address rate, bytes4 rateSelector, uint16 gapBps) s)",
+];
+const POOL_ABI = [
+  "function vaultFactory() view returns (address)",
+  "function isRegisteredVault(address) view returns (bool)",
+];
+
+/**
+ * The routed product: checks 1-5 on its own deployment, then R1-R4.
+ * `record` is the network's whole entry; its routed deployment is record.routed.
+ */
+async function checkRoutedConfig({ ethers, runner, record, pairsConfig }) {
+  const r = record.routed;
+  if (!r) throw new Error("No routed deployment is recorded for this network (deployed-addresses.json -> routed).");
+  const base = await checkCarryConfig({ ethers, runner, record: r, pairsConfig });
+  const checks = base.checks;
+  const add = (id, ok, title, detail) => checks.push({ id, ok, title, detail });
+  const at = (a, abi) => new ethers.Contract(a, abi, runner);
+
+  // R1. Separation from the carry product.
+  const factory = at(r.vaultFactory, ROUTED_FACTORY_ABI);
+  const reserve = at(r.insurancePool, POOL_ABI);
+  const sep = [];
+  for (const [what, key] of [["asset registry", "assetRegistry"], ["protection reserve", "insurancePool"], ["vault factory", "vaultFactory"]]) {
+    if (record[key] && same(record[key], r[key])) sep.push(`the routed ${what} IS the carry ${what} (${r[key]})`);
+  }
+  if (!same(await factory.assetRegistry(), r.assetRegistry)) sep.push(`the routed factory reads registry ${await factory.assetRegistry()}, not ${r.assetRegistry}`);
+  if (!same(await factory.insurancePool(), r.insurancePool)) sep.push(`the routed factory pays into reserve ${await factory.insurancePool()}, not ${r.insurancePool}`);
+  if (!same(await reserve.vaultFactory(), r.vaultFactory)) sep.push(`the routed reserve is wired to factory ${await reserve.vaultFactory()}, not the routed factory`);
+  const kyc = await factory.kycRegistry();
+  if (!same(kyc, r.kycRegistry)) sep.push(`the routed factory checks identity at ${kyc}, the record says ${r.kycRegistry}`);
+  if (r.kycShared && record.kycRegistry && !same(kyc, record.kycRegistry)) sep.push(`the identity registry should be shared with carry (${record.kycRegistry}) but is ${kyc}`);
+  add("R1", sep.length === 0, "Routed registry, reserve and factory are separate from carry; identity registry shared",
+    sep.length ? sep.join("; ") + ". A routed loss could reach the carry product's reserve or settings: stop and investigate."
+      : `registry ${r.assetRegistry}, reserve ${r.insurancePool} (wired to factory ${r.vaultFactory}); identity ${kyc}${r.kycShared ? " (shared)" : ""}`);
+
+  // R2. Wiring of the unaudited contracts, and every routed loan's reserve.
+  const wiring = [];
+  const template = at(await factory.vaultImplementation(), TEMPLATE_ABI);
+  if (!same(await factory.vaultImplementation(), r.vaultImplementation)) wiring.push(`the factory clones ${await factory.vaultImplementation()}, not the recorded template ${r.vaultImplementation}`);
+  if (!same(await template.PRICE_ROUTER(), r.priceRouter)) wiring.push(`the template prices through ${await template.PRICE_ROUTER()}, not ${r.priceRouter}`);
+  if (!same(await template.SWAP_EXECUTOR(), r.swapExecutor)) wiring.push(`the template trades through ${await template.SWAP_EXECUTOR()}, not ${r.swapExecutor}`);
+  const exec = at(r.swapExecutor, EXECUTOR_ABI), router = at(r.priceRouter, ROUTER_ABI);
+  if (!same(await exec.registry(), r.assetRegistry)) wiring.push(`the swap executor reads registry ${await exec.registry()}`);
+  if (!same(await exec.vaults(), r.insurancePool)) wiring.push(`the swap executor accepts vaults listed by ${await exec.vaults()}, not the routed reserve`);
+  if (!same(await router.registry(), r.assetRegistry)) wiring.push(`the price router reads registry ${await router.registry()}`);
+  const carryReserve = record.insurancePool ? at(record.insurancePool, POOL_ABI) : null;
+  const n = Number(await factory.totalVaults());
+  for (let i = 0; i < n; i++) {
+    const v = await factory.allVaults(i);
+    if (!(await reserve.isRegisteredVault(v))) wiring.push(`routed loan ${v} is not registered with the routed reserve`);
+    if (carryReserve && !same(record.insurancePool, r.insurancePool) && (await carryReserve.isRegisteredVault(v))) wiring.push(`routed loan ${v} is registered with the CARRY reserve`);
+  }
+  add("R2", wiring.length === 0, "Routed contracts wired to each other only; every routed loan on the routed reserve",
+    wiring.length ? wiring.join("; ") : `template ${r.vaultImplementation}: price router ${r.priceRouter}, swap executor ${r.swapExecutor}; ${n} routed loan(s), all on the routed reserve`);
+
+  // R3. Approved aggregators, exactly as recorded.
+  const aggProblems = [], aggOk = [];
+  for (const a of r.aggregators || []) {
+    const [approved, spender, fns] = await exec.aggregator(a.target);
+    const want = [...a.functions].map((f) => f.toLowerCase()).sort().join(",");
+    const got = [...fns].map((f) => f.toLowerCase()).sort().join(",");
+    if (!approved) aggProblems.push(`${a.name} (${a.target}) is not approved: routed trades use the fallback pool only`);
+    else if (!same(spender, a.spender) || want !== got) aggProblems.push(`${a.name} is approved with spender ${spender} and functions ${got}, recorded ${a.spender} and ${want}`);
+    else aggOk.push(`${a.name} ${a.target} (${got})`);
+  }
+  add("R3", aggProblems.length === 0, "Recorded aggregators approved exactly as recorded",
+    (aggProblems.length ? aggProblems.join("; ") : aggOk.join("; ") || "none recorded") +
+    ". Any aggregator added outside the record raises 🚨 in the watcher.");
+
+  // R4. Price sources, size cap, and a readable price now.
+  const pr = r.prices || {};
+  const priceProblems = [];
+  const W = r.tokens.WETH, T = r.tokens.wstETH;
+  const ts = await router.tokenSource(W);
+  if (pr.wethUsd && !same(ts.usd.feed, pr.wethUsd.feed)) priceProblems.push(`WETH is priced from feed ${ts.usd.feed}, recorded ${pr.wethUsd.feed}`);
+  if (pr.wethUsd && Number(ts.usd.maxAge) !== Number(pr.wethUsd.maxAge)) priceProblems.push(`WETH feed age limit ${ts.usd.maxAge}s, recorded ${pr.wethUsd.maxAge}s`);
+  const [set, ps] = await router.pairSource(T, W);
+  if (!set) priceProblems.push("no wstETH/WETH pair source set");
+  else {
+    if (pr.pairCheck && !same(ps.check.feed, pr.pairCheck.feed)) priceProblems.push(`wstETH/WETH is checked against feed ${ps.check.feed}, recorded ${pr.pairCheck.feed}`);
+    if (pr.pairCheck && Number(ps.check.maxAge) !== Number(pr.pairCheck.maxAge)) priceProblems.push(`check feed age limit ${ps.check.maxAge}s, recorded ${pr.pairCheck.maxAge}s`);
+    if (pr.rateSource && !same(ps.rate, pr.rateSource)) priceProblems.push(`rate read from ${ps.rate}, recorded ${pr.rateSource}`);
+    if (pr.pairGapBps !== undefined && Number(ps.gapBps) > Number(pr.pairGapBps)) priceProblems.push(`gap ${Number(ps.gapBps) / 100}% is wider than the recorded ${Number(pr.pairGapBps) / 100}%`);
+  }
+  const cap = await router.maxPositionUsd(T);
+  if (pr.maxPositionUsd !== undefined && (cap === 0n || cap > BigInt(pr.maxPositionUsd))) {
+    priceProblems.push(cap === 0n ? "the wstETH size cap has been removed" : `the wstETH size cap is $${ethers.formatEther(cap)}, above the recorded $${ethers.formatEther(BigInt(pr.maxPositionUsd))}`);
+  }
+  const [ok, out] = await router.quote(T, W, 10n ** 18n);
+  if (!ok) priceProblems.push("wstETH cannot be priced right now (a feed stale, the pool and feed apart, or the pool's history or depth failing): routed purchases are refused and settlement waits until it is readable");
+  add("R4", priceProblems.length === 0, "Routed price sources as recorded; size cap not raised; price readable now",
+    priceProblems.length ? priceProblems.join("; ")
+      : `1 wstETH = ${Number(ethers.formatEther(out)).toFixed(6)} WETH; gap ${Number(ps.gapBps) / 100}%; size cap $${Number(ethers.formatEther(cap)).toLocaleString("en-AU")}`);
+
+  return { ok: checks.every((c) => c.ok), checks, exposure: base.exposure };
+}
+
 function report(result, log = console.log) {
   for (const c of result.checks) log(`${c.ok ? "PASS" : "FAIL"}  ${c.id.padEnd(10)} ${c.title}\n                 ${c.detail}`);
   log(result.ok ? "\nAll checks pass." : `\n${result.checks.filter((c) => !c.ok).length} check(s) FAILED.`);
@@ -217,16 +355,31 @@ async function main() {
   const pairsPath = process.env.PAIRS_FILE || DEFAULT_PAIRS_PATH;
   const all = JSON.parse(fs.readFileSync(addressesPath, "utf8"));
   const record = all[network];
-  if (!record || !record.assetRegistry) throw new Error(`No carry deployment recorded for "${network}" in ${addressesPath}.`);
-  console.log(`Carry configuration check — ${network} (read-only), ${new Date().toISOString()}`);
-  console.log(`Record: ${path.basename(addressesPath)}; approved pairs: ${path.basename(pairsPath)}\n`);
-  const result = await checkCarryConfig({ ethers, runner: ethers.provider, record, pairsConfig: loadPairs(pairsPath) });
-  report(result);
-  if (!result.ok) process.exitCode = 1;
+  if (!record) throw new Error(`No deployment recorded for "${network}" in ${addressesPath}.`);
+  const product = process.env.PRODUCT || (record.routed ? "all" : "carry");
+  if (!["carry", "routed", "all"].includes(product)) throw new Error(`PRODUCT must be carry, routed or all, not "${product}".`);
+  const pairsConfig = loadPairs(pairsPath);
+  console.log(`Configuration check — ${network} (read-only), ${new Date().toISOString()}`);
+  console.log(`Record: ${path.basename(addressesPath)}; approved pairs: ${path.basename(pairsPath)}; product: ${product}`);
+  let failed = false;
+  if (product !== "routed") {
+    if (!record.assetRegistry) throw new Error(`No carry deployment recorded for "${network}". Use PRODUCT=routed for the routed product alone.`);
+    console.log("\n--- Carry product ---");
+    const result = await checkCarryConfig({ ethers, runner: ethers.provider, record, pairsConfig });
+    report(result);
+    failed = failed || !result.ok;
+  }
+  if (product !== "carry") {
+    console.log("\n--- Routed product (NOT AUDITED: RoutedVault, PriceRouter, SwapExecutor) ---");
+    const result = await checkRoutedConfig({ ethers, runner: ethers.provider, record, pairsConfig });
+    report(result);
+    failed = failed || !result.ok;
+  }
+  if (failed) process.exitCode = 1;
 }
 
 if (require.main === module) {
   main().catch((e) => { console.error(e.message || e); process.exitCode = 1; });
 }
 
-module.exports = { checkCarryConfig, loadPairs, report };
+module.exports = { checkCarryConfig, checkRoutedConfig, loadPairs, report };
