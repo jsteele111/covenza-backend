@@ -22,6 +22,13 @@
  * PENDING RECORD. Each queued call is written to pending-timelock.json, keyed
  * by network, so scripts/execute-timelocked.js can execute it after the delay
  * without anyone reconstructing the calldata by hand.
+ *
+ * An entry is identified by its CONTRACT and its id together. The id is the
+ * hash of the call alone, so the same call announced on two contracts (the
+ * carry and routed registries both switching outage detection off) has the
+ * same id on both; matching on the id alone let the second announcement
+ * replace the first in the record (found by the routed watcher test,
+ * 28 Nov 2026).
  */
 
 const fs = require("fs");
@@ -107,7 +114,7 @@ async function sendOrQueue(contract, method, args, opts = {}) {
     const announced = delay > 0n && (await contract.isExecutable(id));
     await (await contract[method](...args)).wait();
     console.log(`  ${label}${announced ? " (announced earlier, now executed)" : ""}`);
-    if (announced) { clearPending(network, id); }
+    if (announced) { clearPending(network, id, target); }
     return "executed";
   }
 
@@ -120,7 +127,7 @@ async function sendOrQueue(contract, method, args, opts = {}) {
 
   await (await contract.queueAction(id)).wait();
   const all = readPending();
-  all[network] = (all[network] || []).filter((p) => p.id !== id);
+  all[network] = (all[network] || []).filter((p) => !isEntry(p, id, target));
   all[network].push({
     label, target, method, args: args.map(String), data, id,
     executableAt: new Date((Math.floor(Date.now() / 1000) + Number(delay)) * 1000).toISOString(),
@@ -132,11 +139,18 @@ async function sendOrQueue(contract, method, args, opts = {}) {
   return "queued";
 }
 
-function clearPending(network, id) {
+/** True if record entry `p` is the announcement `id` on contract `target`. */
+function isEntry(p, id, target) {
+  return p.id === id && String(p.target || "").toLowerCase() === String(target || "").toLowerCase();
+}
+
+/** Removes the announcement `id` on contract `target` from the record, and nothing else. */
+function clearPending(network, id, target) {
+  if (!target) throw new Error("clearPending needs the contract as well as the id: the same id can be pending on two contracts.");
   const all = readPending();
   if (!all[network]) return;
-  all[network] = all[network].filter((p) => p.id !== id);
+  all[network] = all[network].filter((p) => !isEntry(p, id, target));
   writePending(all);
 }
 
-module.exports = { sendOrQueue, readPending, writePending, clearPending, PENDING_PATH, fmt };
+module.exports = { sendOrQueue, readPending, writePending, clearPending, isEntry, PENDING_PATH, fmt };

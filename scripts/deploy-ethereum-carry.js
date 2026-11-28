@@ -69,7 +69,7 @@ const path = require("path");
 const { guardProductionConfig, isProduction } = require("./lib/production-guards");
 const { requireProductionSafe } = require("./lib/safe-checks");
 const { envFileFor, requireTypedConfirmation } = require("./lib/production-env");
-const { sendOrQueue, readPending, writePending, fmt } = require("./lib/timelock");
+const { sendOrQueue, readPending, writePending, isEntry, fmt } = require("./lib/timelock");
 const { checkPoolHistory } = require("./lib/pool-history");
 
 // Ethereum mainnet. Verify every address on Etherscan before a real run.
@@ -238,7 +238,8 @@ async function deployCarry(o) {
   } else {
     const id = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(["string", "address"], ["setVaultFactory", factoryAddr]));
     const pending = readPending();
-    pending[network] = (pending[network] || []).filter((p) => p.id !== id);
+    const reserveAddr = await reserve.getAddress();
+    pending[network] = (pending[network] || []).filter((p) => !isEntry(p, id, reserveAddr));
     pending[network].push({
       label: `InsurancePool.setVaultFactory(${factoryAddr})`,
       target: await reserve.getAddress(), method: "setVaultFactory", args: [factoryAddr],

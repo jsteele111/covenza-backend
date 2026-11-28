@@ -38,7 +38,7 @@ async function main() {
 
     if (queuedAt === 0n) {
       console.log(`\n- ${p.label}: no longer queued (executed or cancelled elsewhere). Removing.`);
-      clearPending(network, p.id);
+      clearPending(network, p.id, p.target);
       continue;
     }
     if ((await c.executionDeadline(p.id)) < now) {
@@ -58,7 +58,7 @@ async function main() {
     const tx = await signer.sendTransaction({ to: p.target, data: p.data });
     await tx.wait();
     console.log(`  done (${tx.hash})`);
-    clearPending(network, p.id);
+    clearPending(network, p.id, p.target);
   }
 }
 

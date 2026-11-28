@@ -9,7 +9,10 @@
  * announcement, and only if someone notices it in time.
  *
  * WHAT IT ALERTS ON (asset registry, protection reserve, identity registry,
- * vault factory, and the price router once one is deployed):
+ * vault factory, and the price router once one is deployed; and, when the
+ * record holds a routed deployment (deployed-addresses.json -> routed), the
+ * routed registry, reserve, factory, PriceRouter and SwapExecutor too, named
+ * "Routed …" in alerts; the shared identity registry is watched once):
  *   - every timelock ANNOUNCEMENT, cancellation and execution, described in
  *     plain words where it can be decoded, with when it becomes executable;
  *   - 🚨 an announcement that is NOT in our scripts' record
@@ -19,7 +22,9 @@
  *     when one lapses unexecuted;
  *   - important changes that are NOT timelocked: a new operator or owner
  *     nominated or accepted, assets listed or removed, tier and pool
- *     settings, identity providers, reserve withdrawals and wiring;
+ *     settings, identity providers, reserve withdrawals and wiring, price
+ *     sources, and 🚨 an aggregator approved on the SwapExecutor (removing
+ *     one is reported too);
  *   - three failed checks in a row (RPC trouble), and a daily "still
  *     watching" message, so silence never looks like all-clear.
  *
@@ -70,6 +75,7 @@ const WATCHED = [
   ["kycRegistry", "KYCRegistry"],
   ["vaultFactory", "VaultFactory"],
   ["priceRouter", "PriceRouter"],     // aggregator build (NOT AUDITED), once deployed
+  ["swapExecutor", "SwapExecutor"],   // aggregator build (NOT AUDITED), routed product
 ];
 
 // Events that are NOT timelocked but change who controls what, or the risk settings.
@@ -89,7 +95,29 @@ const INSTANT_EVENTS = {
   InsuranceSkimRateUpdated: false, MaxMandateDurationUpdated: false,
   // PriceRouter: a new or changed price source decides every trade and settlement price.
   TokenSourceSet: true, PairSourceSet: true, MaxPositionSet: false,
+  // SwapExecutor: an approved aggregator may be handed the vaults' tokens on every routed trade.
+  AggregatorAdded: true, AggregatorRemoved: false,
 };
+
+/**
+ * The contracts to watch: the record's own (carry), then its routed
+ * deployment's, prefixed "Routed " in alerts. An address appears once, under
+ * its first name (the shared identity registry stays "KYCRegistry").
+ */
+function watchedContracts(record) {
+  const out = [];
+  const addFrom = (rec, prefix) => {
+    if (!rec) return;
+    for (const [key, artifact] of WATCHED) {
+      const address = rec[key];
+      if (!address || out.some((c) => same(c.address, address))) continue;
+      out.push({ name: prefix + artifact, artifact, address });
+    }
+  };
+  addFrom(record, "");
+  addFrom(record.routed, "Routed ");
+  return out;
+}
 
 const SAFE_IFACE = new ethers.Interface([
   "function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures) returns (bool)",
@@ -162,9 +190,7 @@ function createWatcher(o) {
   const tag = `[Covenza watch · ${o.network}]`;
   const say = (text) => o.send(`${tag} ${text}`);
 
-  const contracts = WATCHED.filter(([key]) => o.record[key]).map(([key, name]) => ({
-    name, address: o.record[key], iface: new ethers.Interface(loadAbi(name, artifactsDir)),
-  }));
+  const contracts = watchedContracts(o.record).map((c) => ({ ...c, iface: new ethers.Interface(loadAbi(c.artifact, artifactsDir)) }));
   if (contracts.length === 0) throw new Error("The deployment record has none of: " + WATCHED.map((w) => w[0]).join(", "));
   const byAddress = (a) => contracts.find((c) => same(c.address, a));
 
@@ -433,4 +459,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createWatcher, sendTelegram, INSTANT_EVENTS, NETWORKS };
+module.exports = { createWatcher, sendTelegram, watchedContracts, INSTANT_EVENTS, NETWORKS };
