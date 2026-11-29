@@ -10,17 +10,20 @@
  *
  * WHAT IT CHECKS
  *   Ethereum: the ETH / USD and STETH / ETH feeds in deploy-routed.js.
- *   Robinhood Chain: the five Stock Token feeds and tokens in
- *   survey-robinhood-v4.js (NVDA, TSLA, AMZN, AMD, PLTR), and that
- *   check-robinhood-feeds.js uses the same addresses.
+ *   Robinhood Chain: the routed configuration in deploy-routed.js
+ *   (ROBINHOOD_ROUTED, 29 Nov 2026): the USDG / USD and ETH / USD feeds, and
+ *   the five Stock Token feeds and tokens (NVDA, TSLA, AMZN, AMD, PLTR); and
+ *   that survey-robinhood-v4.js and check-robinhood-feeds.js use the same
+ *   Stock Token addresses.
  *
  *   For each feed: is the address in Chainlink's list for THAT network (an
  *   Arbitrum or testnet list is never accepted for Ethereum or Robinhood)?
  *   Is it the feed's proxy (what contracts must read), not the aggregator
  *   behind it? Does Chainlink's name for it match ours? Is it marked as being
- *   shut down? For the Ethereum feeds, is our age limit at least Chainlink's
- *   heartbeat? (For Stock Token feeds the heartbeat is only reported: our
- *   8-hour limit is shorter on purpose, to detect a closed market.)
+ *   shut down? For the crypto and USDG feeds, is our age limit at least
+ *   Chainlink's heartbeat? (For Stock Token feeds the heartbeat is only
+ *   reported: our 8-hour limit is shorter on purpose, to detect a closed
+ *   market.)
  *   For each Stock Token: is the token address in the same list? Chainlink's
  *   list may not include token addresses; if not, it is reported as
  *   UNCONFIRMED (not a failure) and must be confirmed another way.
@@ -45,7 +48,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { ETHEREUM_ROUTED } = require("./deploy-routed");
+const { ETHEREUM_ROUTED, ROBINHOOD_ROUTED } = require("./deploy-routed");
 const { STOCKS } = require("./survey-robinhood-v4");
 
 const ALLOWED_HOSTS = ["docs.chain.link", "reference-data-directory.vercel.app"];
@@ -91,12 +94,20 @@ function expectedChecks() {
     { network: "ethereum", kind: "feed", label: "STETH / ETH feed (deploy-routed.js pairCheckFeed)",
       address: ETHEREUM_ROUTED.pairCheckFeed.feed, name: ETHEREUM_ROUTED.pairCheckFeed.description, maxAge: ETHEREUM_ROUTED.pairCheckFeed.maxAge, heartbeatMustFit: true },
   ];
+  const rh = ROBINHOOD_ROUTED;
+  checks.push({ network: "robinhood", kind: "feed", label: "USDG / USD feed (deploy-routed.js Robinhood loan asset)",
+    address: rh.loanAsset.feed.feed, name: rh.loanAsset.feed.description, maxAge: rh.loanAsset.feed.maxAge, heartbeatMustFit: true });
   // Stock Token feeds: our 8-hour limit is deliberately SHORTER than any
   // off-hours gap, because that is how "market closed" is detected (decision
   // 1, 28 Nov 2026). So Chainlink's heartbeat is reported, not enforced.
-  for (const s of STOCKS) {
-    checks.push({ network: "robinhood", kind: "feed", label: `${s.ticker} price feed`, address: s.feed, ticker: s.ticker, maxAge: STOCK_AGE_LIMIT });
-    checks.push({ network: "robinhood", kind: "token", label: `${s.ticker} Stock Token`, address: s.token, ticker: s.ticker });
+  for (const h of rh.holdings) {
+    if (!h.stockToken) {
+      checks.push({ network: "robinhood", kind: "feed", label: `${h.feed.description} feed (deploy-routed.js Robinhood ${h.symbol})`,
+        address: h.feed.feed, name: h.feed.description, maxAge: h.feed.maxAge, heartbeatMustFit: true });
+      continue;
+    }
+    checks.push({ network: "robinhood", kind: "feed", label: `${h.symbol} price feed`, address: h.feed.feed, ticker: h.symbol, maxAge: h.feed.maxAge || STOCK_AGE_LIMIT });
+    checks.push({ network: "robinhood", kind: "token", label: `${h.symbol} Stock Token`, address: h.address, ticker: h.symbol });
   }
   return checks;
 }
@@ -197,6 +208,7 @@ function entryName(e) {
 }
 
 const squash = (s) => String(s).toUpperCase().replace(/\s+/g, "");
+const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
 /** Checks one expected address against the loaded entries. */
 function checkOne(c, loaded) {
@@ -242,6 +254,11 @@ function checkOne(c, loaded) {
     } else {
       notes.push(`matched field "${field}"`);
     }
+    if (c.ticker && /24\/7/.test(name)) {
+      out.status = "FAIL";
+      out.detail = `this is Chainlink's "${name}" feed, which keeps updating while the market is closed. Use the regular ${c.ticker} feed.`;
+      return out;
+    }
     const nameOk = c.ticker ? squash(name).includes(c.ticker) : squash(name) === squash(c.name);
     if (!nameOk) {
       out.status = "FAIL";
@@ -275,14 +292,18 @@ function checkOne(c, loaded) {
   return out;
 }
 
-/** Our two Robinhood scripts must use the same addresses. */
+/** Our Robinhood scripts must use the same Stock Token addresses as the routed configuration. */
 function consistencyChecks(readFile, root) {
   const other = readFile(path.join(root, "scripts", "check-robinhood-feeds.js")).toLowerCase();
   const out = [];
-  for (const s of STOCKS) {
-    for (const [what, a] of [["feed", s.feed], ["token", s.token]]) {
+  for (const h of ROBINHOOD_ROUTED.holdings.filter((x) => x.stockToken)) {
+    const s = STOCKS.find((x) => x.ticker === h.symbol);
+    for (const [what, a] of [["feed", h.feed.feed], ["token", h.address]]) {
+      const inSurvey = !!s && same(what === "feed" ? s.feed : s.token, a);
+      out.push({ label: `${h.symbol} ${what} same in survey-robinhood-v4.js`, address: a, status: inSurvey ? "PASS" : "FAIL",
+        detail: inSurvey ? "same address" : "survey-robinhood-v4.js uses a different address" });
       const ok = other.includes(a.toLowerCase());
-      out.push({ label: `${s.ticker} ${what} same in check-robinhood-feeds.js`, address: a, status: ok ? "PASS" : "FAIL",
+      out.push({ label: `${h.symbol} ${what} same in check-robinhood-feeds.js`, address: a, status: ok ? "PASS" : "FAIL",
         detail: ok ? "same address" : "check-robinhood-feeds.js uses a different address" });
     }
   }

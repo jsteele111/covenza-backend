@@ -45,6 +45,25 @@
  *       0.5% gap; the size cap is not above the recorded one; and the
  *       held token can be priced now (if not, purchases and settlement wait).
  *
+ * THE DOLLAR LAYOUT (Robinhood Chain, 29 Nov 2026: USDG loans, WETH and
+ * Stock Tokens held). Checks 1-5 are about matched-pair carry and do not
+ * apply; instead:
+ *   D1  Listed assets are exactly the recorded tokens.
+ *   D2  Each holding's approved pool is the recorded one, at the recorded
+ *       fee, with enough history and depth.
+ *   D3  Tier settings as approved, the calibration rule, and every token in
+ *       its recorded tier (Standard).
+ *   D4  Outage detection as recorded (ON on Robinhood Chain).
+ * then R1-R3 as above, and
+ *   R4  Each token's price source exactly as recorded (feed, age limit,
+ *       market check, Stock Token rules); no gap wider and no size cap
+ *       raised or removed.
+ *   R5  Prices readable now. USDG or WETH unreadable fails (no purchase or
+ *       cash settlement anywhere); a Stock Token unreadable is reported
+ *       (normal while its market is closed) but does not fail.
+ * The routed reserve's size for this layout is not yet decided, so there is
+ * no reserve check for it yet.
+ *
  * READINESS ITEM 28 (decision 29 Nov 2026). On a production network the check
  * passes only if the operator types, for that run, that the timelock watcher
  * runs on an always-on server and not only on Jamie's PC:
@@ -81,6 +100,7 @@ const REGISTRY_ABI = [
   "function tierConfig(uint8) view returns (uint256 assumedVolBps, uint256 minDepositBps, uint256 maxTermSeconds, uint256 maxExposureBps, uint256 insurancePremiumBps)",
   "function uniswapFactory() view returns (address)",
   "function twapWindow() view returns (uint256)",
+  "function outageGapThreshold() view returns (uint256)",
 ];
 const RESERVE_ABI = ["function reserveOf(address) view returns (uint256)"];
 const FACTORY_ABI = [
@@ -261,6 +281,66 @@ const POOL_ABI = [
   "function isRegisteredVault(address) view returns (bool)",
 ];
 
+/** Dollar layout: D1-D4 on the routed deployment's own registry. */
+async function checkDollarListing({ ethers, runner, r }) {
+  const checks = [];
+  const add = (id, ok, title, detail) => checks.push({ id, ok, title, detail });
+  const registry = new ethers.Contract(r.assetRegistry, REGISTRY_ABI, runner);
+  const tokens = r.tokens || {};
+  const la = r.loanAsset;
+
+  const listed = await registry.getWhitelistedAssets();
+  const extra = listed.filter((a) => !Object.values(tokens).some((t) => same(t, a)));
+  const missing = Object.keys(tokens).filter((n) => !listed.some((a) => same(a, tokens[n])));
+  add("D1", extra.length === 0 && missing.length === 0, "Listed assets are exactly the recorded tokens",
+    extra.length ? `NOT RECORDED but listed: ${extra.join(", ")}. Remove it (immediate) and investigate.`
+      : missing.length ? `recorded but not listed: ${missing.join(", ")}` : Object.keys(tokens).join(", "));
+
+  for (const [sym, p] of Object.entries((r.uniswap && r.uniswap.pools) || {})) {
+    const label = `${sym}/${la}`;
+    const fee = Number(await registry.poolFeeTier(tokens[sym], tokens[la]));
+    if (fee !== Number(p.fee)) {
+      add(`D2 ${sym}`, false, `${label}: approved pool`, fee === 0 ? `no pool approved (recorded fee tier ${p.fee}): ${sym} cannot be bought or priced`
+        : `approved fee tier is ${fee}, recorded ${p.fee}`);
+      continue;
+    }
+    const h = await checkPoolHistory(registry, tokens[sym], tokens[la], fee, runner);
+    const min = await registry.minPoolLiquidity(tokens[sym], tokens[la]);
+    const depthOk = min > 0n && h.liquidity !== undefined && h.liquidity >= min;
+    const poolOk = same(h.pool, p.pool);
+    add(`D2 ${sym}`, h.ok && depthOk && poolOk, `${label}: approved pool ${h.pool} (fee ${fee})`,
+      !poolOk ? `pool differs from the record (${p.pool})` : !h.ok ? h.reason
+        : !depthOk ? (min === 0n ? "no minimum pool depth set (audit M-01)" : `in-range liquidity ${h.liquidity} is below the minimum ${min}`)
+          : `history ${h.cardinality} slots for a ${h.window}s window; liquidity ${h.liquidity} (minimum ${min})`);
+  }
+
+  const live = [];
+  for (let slot = 0; slot < 3; slot++) {
+    const c = await registry.tierConfig(slot);
+    live.push([c.assumedVolBps, c.minDepositBps, c.maxTermSeconds, c.maxExposureBps, c.insurancePremiumBps].map(Number));
+  }
+  const tierProblems = [];
+  TIERS.forEach((t, slot) => {
+    if (live[slot].join(",") !== t.cfg.join(",")) tierProblems.push(`${TIER_NAMES[slot]} is [${live[slot].join(", ")}], approved [${t.cfg.join(", ")}]`);
+  });
+  for (const [sym, tier] of Object.entries(r.tiers || {})) {
+    const slot = Number(await registry.tierOf(tokens[sym]));
+    if (slot !== Number(tier)) tierProblems.push(`${sym} is in tier slot ${slot} (${TIER_NAMES[slot]}), recorded ${tier}`);
+  }
+  const cal = calibrationProblem(live.map((c, slot) => ({ name: TIER_NAMES[slot], assumedVolBps: c[0], maxExposureBps: c[3] })));
+  if (cal) tierProblems.push(cal);
+  add("D3", tierProblems.length === 0, "Tier settings as approved, calibration rule, every token in its recorded tier",
+    tierProblems.length ? tierProblems.join("; ")
+      : `Standard [${live[1].join(", ")}]: ${Object.keys(r.tiers || {}).join(", ")} in ${[...new Set(Object.values(r.tiers || {}))].map((t) => TIER_NAMES[t]).join(", ")}`);
+
+  const gap = await registry.outageGapThreshold();
+  const on = gap > 0n;
+  add("D4", on === !!r.outageDetection, "Outage detection as recorded",
+    on === !!r.outageDetection ? (on ? `ON (gap ${Number(gap) / 60} minutes): the heartbeat bot must be running` : "OFF")
+      : on ? "ON, but the record says OFF" : "OFF, but this chain needs it ON (single block producer): a sequencer outage could silently use up a grace window");
+  return checks;
+}
+
 /**
  * The routed product: checks 1-5 on its own deployment, then R1-R4.
  * `record` is the network's whole entry; its routed deployment is record.routed.
@@ -268,7 +348,9 @@ const POOL_ABI = [
 async function checkRoutedConfig({ ethers, runner, record, pairsConfig }) {
   const r = record.routed;
   if (!r) throw new Error("No routed deployment is recorded for this network (deployed-addresses.json -> routed).");
-  const base = await checkCarryConfig({ ethers, runner, record: r, pairsConfig });
+  const dollar = r.layout === "dollar";
+  const base = dollar ? { checks: await checkDollarListing({ ethers, runner, r }), exposure: [] }
+    : await checkCarryConfig({ ethers, runner, record: r, pairsConfig });
   const checks = base.checks;
   const add = (id, ok, title, detail) => checks.push({ id, ok, title, detail });
   const at = (a, abi) => new ethers.Contract(a, abi, runner);
@@ -324,6 +406,11 @@ async function checkRoutedConfig({ ethers, runner, record, pairsConfig }) {
     (aggProblems.length ? aggProblems.join("; ") : aggOk.join("; ") || "none recorded") +
     ". Any aggregator added outside the record raises 🚨 in the watcher.");
 
+  if (dollar) {
+    checkDollarPrices({ ethers, r, router, add, results: await readDollarPrices({ r, router }) });
+    return { ok: checks.every((c) => c.ok), checks, exposure: base.exposure };
+  }
+
   // R4. Price sources, size cap, and a readable price now.
   const pr = r.prices || {};
   const priceProblems = [];
@@ -350,6 +437,55 @@ async function checkRoutedConfig({ ethers, runner, record, pairsConfig }) {
       : `1 wstETH = ${Number(ethers.formatEther(out)).toFixed(6)} WETH; gap ${Number(ps.gapBps) / 100}%; size cap $${Number(ethers.formatEther(cap)).toLocaleString("en-AU")}`);
 
   return { ok: checks.every((c) => c.ok), checks, exposure: base.exposure };
+}
+
+/** Dollar layout: reads each recorded token's live source, cap and current price. */
+async function readDollarPrices({ r, router }) {
+  const out = {};
+  const la = r.tokens[r.loanAsset];
+  for (const sym of Object.keys(r.prices || {})) {
+    const t = r.tokens[sym];
+    const src = await router.tokenSource(t);
+    const cap = await router.maxPositionUsd(t);
+    const [ok, value] = sym === r.loanAsset ? await router.quote(t, r.tokens.WETH || t, 10n ** 6n) : await router.quote(t, la, 10n ** 18n);
+    out[sym] = { src, cap, ok, value };
+  }
+  return out;
+}
+
+/** Dollar layout: R4 (sources and caps as recorded) and R5 (readable now). */
+function checkDollarPrices({ ethers, r, add, results }) {
+  const problems = [], notes = [];
+  for (const [sym, rec] of Object.entries(r.prices || {})) {
+    const { src, cap } = results[sym];
+    if (src.fixedOne) problems.push(`${sym} is counted as $1, recorded as priced from feed ${rec.feed}`);
+    if (!same(src.usd.feed, rec.feed)) problems.push(`${sym} is priced from feed ${src.usd.feed}, recorded ${rec.feed}`);
+    if (Number(src.usd.maxAge) !== Number(rec.maxAge)) problems.push(`${sym} feed age limit ${src.usd.maxAge}s, recorded ${rec.maxAge}s`);
+    const wantCheck = rec.checkToken ? r.tokens[rec.checkToken] : ethers.ZeroAddress;
+    if (!same(src.checkToken, wantCheck)) problems.push(`${sym} is checked against ${src.checkToken}, recorded ${rec.checkToken || "none"}`);
+    if (Number(src.checkGapBps) > Number(rec.checkGapBps)) problems.push(`${sym} check gap ${Number(src.checkGapBps) / 100}% is wider than the recorded ${rec.checkGapBps / 100}%`);
+    if (src.stockToken !== !!rec.stockToken) problems.push(`${sym} Stock Token rules are ${src.stockToken ? "on" : "OFF"}, recorded ${rec.stockToken ? "on" : "off"}`);
+    if (rec.maxPositionUsd !== null && rec.maxPositionUsd !== undefined) {
+      const want = BigInt(rec.maxPositionUsd);
+      if (cap === 0n) problems.push(`the ${sym} size cap has been removed`);
+      else if (cap > want) problems.push(`the ${sym} size cap is $${ethers.formatEther(cap)}, above the recorded $${ethers.formatEther(want)}`);
+      else notes.push(`${sym} cap $${Number(ethers.formatEther(cap)).toLocaleString("en-AU")}`);
+    }
+  }
+  add("R4", problems.length === 0, "Routed price sources exactly as recorded; no gap widened, no size cap raised or removed",
+    problems.length ? problems.join("; ") : `${Object.keys(r.prices || {}).join(", ")} from their own feeds; ${notes.join(", ")}`);
+
+  const fails = [], closed = [], readable = [];
+  for (const [sym, rec] of Object.entries(r.prices || {})) {
+    const { ok } = results[sym];
+    if (ok) readable.push(sym);
+    else if (rec.stockToken) closed.push(sym);
+    else fails.push(sym);
+  }
+  add("R5", fails.length === 0, "Prices readable now",
+    (fails.length ? `${fails.join(", ")} cannot be priced: no purchase, and no cash settlement, until it can (a feed stale, the market check failing, or a pool's history or depth failing). ` : "") +
+    `readable: ${readable.join(", ") || "none"}` +
+    (closed.length ? `; not readable: ${closed.join(", ")} (normal while the US market is closed, the issuer has paused its oracle, or a multiplier change is due; investigate if the market is open)` : ""));
 }
 
 const WATCHER_PHRASE = "WATCHER ALWAYS-ON CONFIRMED";
@@ -425,4 +561,4 @@ if (require.main === module) {
   main().catch((e) => { console.error(e.message || e); process.exitCode = 1; });
 }
 
-module.exports = { checkCarryConfig, checkRoutedConfig, checkWatcherConfirmation, WATCHER_PHRASE, loadPairs, report };
+module.exports = { checkCarryConfig, checkRoutedConfig, checkDollarListing, checkWatcherConfirmation, WATCHER_PHRASE, loadPairs, report };

@@ -15,15 +15,19 @@ const { readPending, writePending } = require("../scripts/lib/timelock");
  *   - scripts/deploy-routed.js with the built-in Ethereum configuration: the
  *     real Chainlink ETH/USD and stETH/ETH feeds (checked by description and
  *     age), wstETH's real stEthPerToken(), the real Uniswap V3 wstETH/WETH
- *     0.01% pool and SwapRouter02, and KyberSwap's real router;
+ *     0.01% pool and SwapRouter02, and KyberSwap's and 1inch's real routers;
  *   - a LIVE KyberSwap route, fetched from KyberSwap's public API for this
  *     block and built for our SwapExecutor;
+ *   - a LIVE 1inch route the same way, when ONEINCH_API_KEY is given for the
+ *     run (1inch's API needs a key from a free 1inch Business account;
+ *     without one that purchase is skipped and the report says so);
  *   - the RoutedVaultLens figures checked against the real pool.
  *
  * Nothing is sent to the real chain.
  *
  * Opt-in:  ETHEREUM_MAINNET_RPC_URL in .env, and FORK_ETHEREUM=1 for the run.
- * Needs internet access to aggregator-api.kyberswap.com (no account needed).
+ * Needs internet access to aggregator-api.kyberswap.com (no account needed)
+ * and, for the 1inch purchase, api.1inch.com with $env:ONEINCH_API_KEY="…".
  *
  * Two limits, on purpose:
  *   - The loan is closed early by the borrower rather than run for 90 days,
@@ -43,6 +47,19 @@ const NET = "hardhat";
 
 const KYBER_API = "https://aggregator-api.kyberswap.com/ethereum/api/v1";
 const KYBER_ROUTER = ETHEREUM_ROUTED.aggregators[0].target;
+const ONEINCH_API = "https://api.1inch.com/swap/v6.1/1";
+const ONEINCH_ROUTER = ETHEREUM_ROUTED.aggregators.find((a) => a.name === "1inch").target;
+const ONEINCH_KEY = process.env.ONEINCH_API_KEY;
+
+/** A 1inch route built for our SwapExecutor: it calls the router and receives the output. */
+async function oneinchRoute(tokenIn, tokenOut, amountIn, executor) {
+  const q = new URLSearchParams({ src: tokenIn, dst: tokenOut, amount: amountIn, from: executor, receiver: executor,
+    slippage: "0.5", disableEstimate: "true", compatibility: "true" });
+  const r = await fetch(`${ONEINCH_API}/swap?${q}`, { headers: { authorization: `Bearer ${ONEINCH_KEY}`, accept: "application/json" } });
+  const j = await r.json();
+  if (!j.tx || !j.tx.data) throw new Error(`1inch swap build failed (HTTP ${r.status}): ${JSON.stringify(j).slice(0, 200)}`);
+  return { router: j.tx.to, data: j.tx.data, quotedOut: BigInt(j.dstAmount) };
+}
 
 async function kyberRoute(tokenIn, tokenOut, amountIn, executor, deadline) {
   const q = await fetch(`${KYBER_API}/routes?tokenIn=${tokenIn}&tokenOut=${tokenOut}&amountIn=${amountIn}`, { headers: { "x-client-id": "covenza-test" } });
@@ -83,7 +100,7 @@ async function kyberRoute(tokenIn, tokenOut, amountIn, executor, deadline) {
     await network.provider.request({ method: "hardhat_reset", params: [] });
   });
 
-  it("deploys with the built-in Ethereum configuration: real feeds checked by description and age, KyberSwap approved", async function () {
+  it("deploys with the built-in Ethereum configuration: real feeds checked by description and age, KyberSwap and 1inch approved", async function () {
     const kyc = await (await ethers.getContractFactory("KYCRegistry")).deploy(deployer.address, deployer.address, 0);
     for (const s of [lender, borrower]) await kyc.verify(s.address, 7, ethers.id("case"));
     const logs = [];
@@ -94,6 +111,10 @@ async function kyberRoute(tokenIn, tokenOut, amountIn, executor, deadline) {
     expect(approved).to.equal(true);
     expect(spender).to.equal(KYBER_ROUTER);
     expect(fns).to.deep.equal(["0xe21fd0e9"]);
+    const [approved1, spender1, fns1] = await d.executor.aggregator(ONEINCH_ROUTER);
+    expect(approved1).to.equal(true);
+    expect(spender1).to.equal(ONEINCH_ROUTER);
+    expect(fns1).to.deep.equal(["0x07ed2379"]);
     expect(d.named).to.equal(false);   // the real pool's history is too short until extended (KRAIT-004)
     const rec = JSON.parse(fs.readFileSync(addressesPath, "utf8"))[NET].routed;
     report.push(`Feeds as deployed: ETH/USD ${rec.prices.wethUsd.feed} (age limit ${rec.prices.wethUsd.maxAge}s, bounds ${rec.prices.wethUsd.minAnswer}..${rec.prices.wethUsd.maxAnswer}); ` +
@@ -147,6 +168,26 @@ async function kyberRoute(tokenIn, tokenOut, amountIn, executor, deadline) {
     await vault.connect(borrower).payDeposit();
     expect(await d.reserve.isRegisteredVault(await vault.getAddress())).to.equal(true);
     report.push(`Loan: 10 WETH at 2% for 90 days; deposit 1.25 WETH, premium ${F(premium)} WETH`);
+  });
+
+  it("buys a little wstETH through a LIVE 1inch route (general swap function only), leaving no approval behind", async function () {
+    if (!ONEINCH_KEY) {
+      report.push("1inch purchase SKIPPED: no ONEINCH_API_KEY for this run.");
+      this.skip();
+    }
+    const amount = E("0.5");
+    const route = await oneinchRoute(ETHEREUM_ROUTED.weth, ETHEREUM_ROUTED.wstETH, amount.toString(), await d.executor.getAddress());
+    expect(route.router.toLowerCase(), "1inch should route through its AggregationRouterV6").to.equal(ONEINCH_ROUTER.toLowerCase());
+    expect(route.data.slice(0, 10), "1inch returned a shortcut function, not its general swap: add it only after review")
+      .to.equal("0x07ed2379");
+    const before = await vault.heldAmount(ETHEREUM_ROUTED.wstETH);
+    await expect(vault.connect(borrower).swap(ETHEREUM_ROUTED.wstETH, amount, 1n, { target: ONEINCH_ROUTER, data: route.data }))
+      .to.emit(vault, "RouteUsed").withArgs(ETHEREUM_ROUTED.weth, ETHEREUM_ROUTED.wstETH, ONEINCH_ROUTER);
+    const got = (await vault.heldAmount(ETHEREUM_ROUTED.wstETH)) - before;
+    expect(got).to.be.greaterThan(0n);
+    expect(await weth.allowance(await d.executor.getAddress(), ONEINCH_ROUTER)).to.equal(0n);
+    expect(await wst.balanceOf(await d.executor.getAddress())).to.equal(0n);
+    report.push(`1inch route (function 0x07ed2379): ${F(amount)} WETH -> ${F(got)} wstETH (1inch quoted ${F(route.quotedOut)}); approval back to zero`);
   });
 
   it("buys wstETH through a LIVE KyberSwap route, inside the 1% entry limit and the full-exit check through the real pool", async function () {

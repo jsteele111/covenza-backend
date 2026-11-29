@@ -168,8 +168,11 @@ describe("Routed product: deploy-routed.js and whole loans (step 4a, NOT AUDITED
   describe("Refusals: nothing is sent", function () {
     it("refuses production runs that are missing a setting, aimed at Robinhood, or carry a custom chain", async function () {
       const nonce = await ethers.provider.getTransactionCount(deployer.address);
-      await expectRejects(deployRouted({ ethers, deployer, network: "robinhoodMainnet", treasury: outsider.address }),
-        /no production configuration for robinhoodMainnet/);
+      // Robinhood has a configuration now (dollar layout), refused until the weekday survey fills in pools and caps.
+      await expectRejects(deployRouted({ ethers, deployer, network: "robinhoodMainnet", operatorSafe: outsider.address,
+        treasury: market.address, kycRegistry: await carryKyc.getAddress() }), /weekday survey/);
+      await expectRejects(deployRouted({ ethers, deployer, network: "arbitrum", treasury: outsider.address }),
+        /no production configuration for arbitrum/);
       await expectRejects(deployRouted({ ethers, deployer, network: "mainnet", chain, treasury: outsider.address }),
         /custom chain is refused/);
       await expectRejects(deployRouted({ ethers, deployer, network: "mainnet", treasury: outsider.address, kycRegistry: await carryKyc.getAddress() }),
@@ -197,7 +200,10 @@ describe("Routed product: deploy-routed.js and whole loans (step 4a, NOT AUDITED
       expect(ETHEREUM_ROUTED.wethUsdFeed.description).to.equal("ETH / USD");
       expect(ETHEREUM_ROUTED.pairCheckFeed.description).to.equal("STETH / ETH");
       expect(ETHEREUM_ROUTED.rateSelector).to.equal(ethers.id("stEthPerToken()").slice(0, 10));
-      expect(ETHEREUM_ROUTED.aggregators.map((a) => a.functions)).to.deep.equal([["0xe21fd0e9"]]);
+      expect(ETHEREUM_ROUTED.aggregators.map((a) => a.functions)).to.deep.equal([["0xe21fd0e9"], ["0x07ed2379"]]);
+      // Each aggregator's one function is its general swap, and approval goes to the router itself.
+      expect(ethers.id("swap(address,(address,address,address,address,uint256,uint256,uint256),bytes)").slice(0, 10)).to.equal("0x07ed2379");
+      for (const a of ETHEREUM_ROUTED.aggregators) expect(a.spender).to.equal(a.target);
     });
   });
 

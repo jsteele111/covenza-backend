@@ -1,6 +1,6 @@
 const { expect } = require("chai");
 const { checkAll, report, discoverListUrls, isAllowed } = require("../scripts/check-official-addresses");
-const { ETHEREUM_ROUTED } = require("../scripts/deploy-routed");
+const { ETHEREUM_ROUTED, ROBINHOOD_ROUTED } = require("../scripts/deploy-routed");
 const { STOCKS } = require("../scripts/survey-robinhood-v4");
 
 /**
@@ -19,10 +19,14 @@ describe("check-official-addresses.js (production address confirmation)", functi
     { name: "ETH / USD", proxyAddress: ETHEREUM_ROUTED.wethUsdFeed.feed, contractAddress: OTHER, heartbeat: 3600, decimals: 8 },
     { name: "STETH / ETH", proxyAddress: ETHEREUM_ROUTED.pairCheckFeed.feed, contractAddress: "0x00000000000000000000000000000000000000a2", heartbeat: 86400, decimals: 18 },
   ];
-  const rhEntries = () => STOCKS.map((s, i) => ({
-    name: `${s.ticker} / USD`, proxyAddress: s.feed, contractAddress: `0x00000000000000000000000000000000000000b${i}`, heartbeat: 86400,
-    docs: { assetName: s.ticker, underlyingTokenAddress: s.token },
-  }));
+  const rhEntries = () => [
+    { name: "USDG / USD", proxyAddress: ROBINHOOD_ROUTED.loanAsset.feed.feed, contractAddress: "0x00000000000000000000000000000000000000c1", heartbeat: 86400, decimals: 8 },
+    { name: "ETH / USD", proxyAddress: ROBINHOOD_ROUTED.holdings[0].feed.feed, contractAddress: "0x00000000000000000000000000000000000000c2", heartbeat: 86400, decimals: 8 },
+    ...STOCKS.map((s, i) => ({
+      name: `Robinhood ${s.ticker} / USD`, proxyAddress: s.feed, contractAddress: `0x00000000000000000000000000000000000000b${i}`, heartbeat: 86400,
+      docs: { assetName: s.ticker, underlyingTokenAddress: s.token },
+    })),
+  ];
 
   /** A stand-in for the web: url -> body (string or object), or a status number. */
   function web(routes) {
@@ -53,12 +57,13 @@ describe("check-official-addresses.js (production address confirmation)", functi
       [ETH_LIST]: ethEntries(),
       [RH_LIST]: rhEntries(),
     });
-    expect(r.results.map((x) => x.status)).to.deep.equal(Array(12).fill("PASS"));
+    expect(r.results.map((x) => x.status)).to.deep.equal(Array(14).fill("PASS"));
     expect(r.loaded.ethereum.sources).to.deep.equal([ETH_LIST]);
     expect(r.loaded.robinhood.sources).to.deep.equal([RH_LIST]);
     expect(status(r, "ETH / USD").detail).to.contain("heartbeat 3600s, our limit 7200s");
     expect(r.consistency.every((x) => x.status === "PASS")).to.equal(true);
-    expect(report(r, quiet)).to.deep.equal({ pass: 22, fail: 0, unconfirmed: 0 });
+    expect(status(r, "USDG / USD").detail).to.contain("heartbeat 86400s, our limit 90000s");
+    expect(report(r, quiet)).to.deep.equal({ pass: 34, fail: 0, unconfirmed: 0 });
   });
 
   it("never accepts another network's list: an address only on Arbitrum's list fails for Ethereum", async function () {
@@ -93,7 +98,7 @@ describe("check-official-addresses.js (production address confirmation)", functi
     expect(status(r1, "ETH / USD").detail).to.contain('"BTC / USD"');
 
     const rh = rhEntries();
-    rh[0].name = "TSLA / USD";
+    rh.find((x) => x.name === "Robinhood NVDA / USD").name = "Robinhood TSLA / USD";
     const r2 = (await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rh })).r;
     expect(status(r2, "NVDA price feed").status).to.equal("FAIL");
   });
@@ -108,12 +113,20 @@ describe("check-official-addresses.js (production address confirmation)", functi
     expect(status(r, "STETH / ETH").detail).to.contain("shorter than Chainlink's heartbeat");
   });
 
+  it("fails a Stock Token feed that is Chainlink's 24/7 version, which keeps updating while the market is closed", async function () {
+    const rh = rhEntries();
+    rh.find((e) => e.name === "Robinhood NVDA / USD").name = "Robinhood NVDA (24/7)";
+    const { r } = await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rh });
+    expect(status(r, "NVDA price feed").status).to.equal("FAIL");
+    expect(status(r, "NVDA price feed").detail).to.contain("24/7");
+  });
+
   it("reports tokens missing from Chainlink's list as UNCONFIRMED, not as passing", async function () {
     const rh = rhEntries().map(({ docs, ...rest }) => rest);
     const { r } = await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rh });
     expect(status(r, "NVDA price feed").status).to.equal("PASS");
     expect(status(r, "NVDA Stock Token").status).to.equal("UNCONFIRMED");
-    expect(report(r, quiet)).to.deep.equal({ pass: 17, fail: 0, unconfirmed: 5 });
+    expect(report(r, quiet)).to.deep.equal({ pass: 29, fail: 0, unconfirmed: 5 });
   });
 
   it("when no list can be loaded, everything is UNCONFIRMED and only Chainlink hosts were contacted", async function () {
