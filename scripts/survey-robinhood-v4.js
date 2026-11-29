@@ -27,6 +27,23 @@
  * the real cost of exiting each size, which is what decides whether a pool
  * can be a fallback (the vault's exit floor is the reference price less 2%).
  *
+ * BLOCK TIME AND PRICE-HISTORY COVERAGE (added 29 Nov 2026). The audited
+ * pool-history rule (KRAIT-004) asks for more than 1,800 history slots for a
+ * 30-minute average, which assumes at most one price record per second.
+ * Uniswap V3 writes at most one record per block, and Robinhood Chain makes
+ * blocks far faster than one a second. Someone trading in every block could
+ * then cycle a pool's whole history in minutes, the 30-minute average would
+ * fail, and the token's price would become unreadable (the KRAIT-004 attack
+ * again). So the survey measures:
+ *   - the chain's real time per block (over the last 100,000 blocks, and the
+ *     last 1,000);
+ *   - for each V3 pool, how far back its history reaches now, and how far it
+ *     would reach if someone traded in every block (slots x time per block);
+ *   - the slots each pool would need for 30 minutes at the fastest measured
+ *     block time, with a margin.
+ * The WETH/USDG pools are surveyed too: WETH is a holding, and USDG's market
+ * check reads the WETH/USDG pool.
+ *
  * ADDRESSES. Uniswap's from developers.uniswap.org (v3 and v4 deployment
  * pages, Robinhood Chain); WETH and USDG from 1inch's Robinhood Chain help
  * page; Stock Tokens and feeds are the candidates already checked by
@@ -98,7 +115,10 @@ const FEED = ["function description() view returns (string)", "function decimals
   "function latestRoundData() view returns (uint80, int256, uint256, uint256, uint80)"];
 const V3_FACTORY = ["function getPool(address,address,uint24) view returns (address)"];
 const V3_POOL = ["function liquidity() view returns (uint128)",
-  "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)"];
+  "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)",
+  "function observations(uint256) view returns (uint32 blockTimestamp, int56 tickCumulative, uint160 secondsPerLiquidityCumulativeX128, bool initialized)"];
+const TWAP_WINDOW = 1800;            // AssetRegistry.twapWindow at launch (30 minutes)
+const HISTORY_MARGIN = 1.25;         // slots needed = 30 minutes / fastest block time, plus 25%
 const V3_QUOTER = ["function quoteExactInputSingle((address tokenIn, address tokenOut, uint256 amountIn, uint24 fee, uint160 sqrtPriceLimitX96)) returns (uint256 amountOut, uint160, uint32, uint256)"];
 const V4_STATE = ["function getSlot0(bytes32) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)",
   "function getLiquidity(bytes32) view returns (uint128)"];
@@ -213,12 +233,60 @@ async function findV4Pools(provider, tokens, fromBlock, toBlock, { maxSearches, 
   return { found, searches, covered: !stopped, stopped, reachedBlock: Math.min(reached[0], reached[1]) };
 }
 
+/**
+ * The chain's real time per block: the average over the last `span` blocks
+ * and over the last `recent` blocks. The faster (smaller) of the two is the
+ * one that matters for price history.
+ */
+async function measureBlockTime(provider, latest, { span = 100_000, recent = 1_000 } = {}) {
+  const ts = async (n) => Number((await withTimeout(() => provider.getBlock(n))).timestamp);
+  const now = await ts(latest);
+  const per = async (k) => {
+    const n = Math.max(0, latest - k);
+    const blocks = latest - n;
+    return blocks > 0 ? (now - (await ts(n))) / blocks : undefined;
+  };
+  const avg = await per(span), rec = await per(recent);
+  const fastest = [avg, rec].filter((x) => x !== undefined && x > 0).reduce((m, x) => Math.min(m, x), Infinity);
+  return { latest, now, spanBlocks: span, avgSeconds: avg, recentBlocks: recent, recentSeconds: rec, fastestSeconds: Number.isFinite(fastest) ? fastest : undefined };
+}
+
+/**
+ * What a V3 pool's price history covers: how far back it reaches now, how far
+ * it would reach if someone traded in every block, and the slots needed for
+ * the 30-minute average at the fastest block time.
+ */
+function historyVerdict({ slots, oldestAgeSeconds, blockSeconds, window = TWAP_WINDOW, margin = HISTORY_MARGIN }) {
+  const worstCaseSeconds = blockSeconds ? slots * blockSeconds : undefined;
+  const slotsNeeded = blockSeconds ? Math.ceil((window / blockSeconds) * margin) + 1 : undefined;
+  const nowOk = oldestAgeSeconds === undefined ? undefined : oldestAgeSeconds >= window;
+  const worstOk = worstCaseSeconds === undefined ? undefined : worstCaseSeconds >= window * margin;
+  return { slots, oldestAgeSeconds, worstCaseSeconds, slotsNeeded, nowOk, worstOk, growBy: slotsNeeded && slots < slotsNeeded ? slotsNeeded - slots : 0 };
+}
+
+/** Reads a V3 pool's oldest live history record and returns the verdict. */
+async function poolHistory(pool, s0, nowTs, blockSeconds) {
+  if (!s0) return undefined;
+  const card = Number(s0.observationCardinality);
+  let o = await tryCall(() => pool.observations((Number(s0.observationIndex) + 1) % card));
+  if (!o || !o.initialized) o = await tryCall(() => pool.observations(0));   // the ring has not wrapped yet
+  const oldestAgeSeconds = o && o.initialized ? nowTs - Number(o.blockTimestamp) : undefined;
+  return historyVerdict({ slots: card, oldestAgeSeconds, blockSeconds });
+}
+
 async function survey({ provider, tickers, fromBlock = 0, maxLogSearches = 400, chunk = 5_000_000, timeoutS = 30, log = console.log }) {
   TIMEOUT_MS = timeoutS * 1000;
   const chainId = BigInt(await withTimeout(() => provider.send("eth_chainId", [])));
   if (chainId !== CHAIN_ID) throw new Error(`Connected to chain ${chainId}, not Robinhood Chain (${CHAIN_ID}).`);
   const latest = await withTimeout(() => provider.getBlockNumber());
-  log(`Connected to Robinhood Chain at block ${latest}. Checking the Uniswap and quote-token addresses…`);
+  log(`Connected to Robinhood Chain at block ${latest}. Measuring block time…`);
+  let blockTime;
+  try { blockTime = await measureBlockTime(provider, latest); }
+  catch (e) { blockTime = { error: e.message }; }
+  const bs = blockTime.fastestSeconds;
+  log(bs ? `  ${blockTime.avgSeconds?.toFixed(3)} s per block over the last ${blockTime.spanBlocks.toLocaleString()} blocks; ${blockTime.recentSeconds?.toFixed(3)} s over the last ${blockTime.recentBlocks.toLocaleString()}.`
+    : `  could not measure (${blockTime.error || "no data"}); history coverage will show the current reach only.`);
+  log("Checking the Uniswap and quote-token addresses…");
   const problems = [];
   for (const [name, a] of Object.entries(UNI)) {
     if ((await provider.getCode(a)) === "0x") problems.push(`${name} ${a} has no code`);
@@ -252,6 +320,25 @@ async function survey({ provider, tickers, fromBlock = 0, maxLogSearches = 400, 
   }
   const quoteUsd = { USDG: 10n ** 18n, WETH: ethUsd, ETH: ethUsd };
 
+  // WETH/USDG: WETH is a holding, and USDG's market check reads this pool.
+  const wethPools = [];
+  if (quotes.WETH && quotes.USDG) {
+    log("WETH/USDG: reading its pools, their history, and quoting WETH sales…");
+    const f3 = new ethers.Contract(UNI.v3Factory, V3_FACTORY, provider);
+    const q3 = new ethers.Contract(UNI.v3Quoter, V3_QUOTER, provider);
+    const wethAsStock = { ...quotes.WETH, token: quotes.WETH.address, ticker: "WETH", priceUsd: ethUsd };
+    for (const fee of V3_FEES) {
+      const a = await tryCall(() => f3.getPool(quotes.WETH.address, quotes.USDG.address, fee));
+      if (!a || a === ethers.ZeroAddress) continue;
+      const pool = new ethers.Contract(a, V3_POOL, provider);
+      const [liq, s0] = [await tryCall(() => pool.liquidity()), await tryCall(() => pool.slot0())];
+      const history = await poolHistory(pool, s0, blockTime.now ?? Math.floor(Date.now() / 1000), bs);
+      const quotesOut = ethUsd ? await sellQuotes((amt) => q3.quoteExactInputSingle.staticCall({ tokenIn: quotes.WETH.address, tokenOut: quotes.USDG.address, amountIn: amt, fee, sqrtPriceLimitX96: 0 }).then((r) => r[0]),
+        wethAsStock, quotes.USDG, quoteUsd.USDG) : [];
+      wethPools.push({ version: "V3", quote: "USDG", fee, address: a, liquidity: liq?.toString(), historySlots: s0 ? Number(s0.observationCardinality) : undefined, history, quotes: quotesOut });
+    }
+  }
+
   const v3f = new ethers.Contract(UNI.v3Factory, V3_FACTORY, provider);
   const v3q = new ethers.Contract(UNI.v3Quoter, V3_QUOTER, provider);
   const v4s = new ethers.Contract(UNI.v4StateView, V4_STATE, provider);
@@ -283,9 +370,10 @@ async function survey({ provider, tickers, fromBlock = 0, maxLogSearches = 400, 
         if (!addr || addr === ethers.ZeroAddress) continue;
         const pool = new ethers.Contract(addr, V3_POOL, provider);
         const [liq, s0] = [await tryCall(() => pool.liquidity()), await tryCall(() => pool.slot0())];
+        const history = await poolHistory(pool, s0, blockTime.now ?? Math.floor(Date.now() / 1000), bs);
         const quotesOut = await sellQuotes((amt) => v3q.quoteExactInputSingle.staticCall({ tokenIn: s.token, tokenOut: q.address, amountIn: amt, fee, sqrtPriceLimitX96: 0 }).then((r) => r[0]),
           stock, q, quoteUsd[qn]);
-        pools.push({ version: "V3", quote: qn, fee, address: addr, liquidity: liq?.toString(), historySlots: s0 ? Number(s0.observationCardinality) : undefined, hooks: null, hookClass: "no hook (V3)", quotes: quotesOut });
+        pools.push({ version: "V3", quote: qn, fee, address: addr, liquidity: liq?.toString(), historySlots: s0 ? Number(s0.observationCardinality) : undefined, history, hooks: null, hookClass: "no hook (V3)", quotes: quotesOut });
       }
     }
 
@@ -322,7 +410,7 @@ async function survey({ provider, tickers, fromBlock = 0, maxLogSearches = 400, 
     results.push({ ticker: s.ticker, token: s.token, symbol: stock.symbol, priceUsd: Number(ethers.formatUnits(stock.priceUsd, 18)),
       feedAgeHours: stock.feedAgeHours, pools });
   }
-  return { block: latest, logSearch: { searches: search.searches, covered: search.covered, stopped: search.stopped, reachedBlock: search.reachedBlock, fromBlock }, problems, ethUsd: ethUsd ? Number(ethers.formatUnits(ethUsd, 18)) : undefined, ethSource, results };
+  return { block: latest, blockTime, wethPools, logSearch: { searches: search.searches, covered: search.covered, stopped: search.stopped, reachedBlock: search.reachedBlock, fromBlock }, problems, ethUsd: ethUsd ? Number(ethers.formatUnits(ethUsd, 18)) : undefined, ethSource, results };
 }
 
 function report(r, log = console.log) {
@@ -331,7 +419,31 @@ function report(r, log = console.log) {
   log(ls.covered ? `Pools with hooks: the whole chain was searched (${ls.searches} searches), so every V4 pool holding these tokens is listed.`
     : `Pools with hooks: search NOT complete (${ls.stopped}${ls.reachedBlock !== undefined ? `; reached block ${ls.reachedBlock}` : ""}). V4 pools WITH hooks may be missing below; pools without hooks are all listed.`);
   log(r.ethUsd ? `ETH valued at $${r.ethUsd.toFixed(2)} (${r.ethSource}); USDG at $1.` : "ETH price unknown: WETH and ETH sales are shown as amounts only (set $env:ETH_USD to give one).");
+  const bt = r.blockTime || {};
+  if (bt.fastestSeconds) {
+    const need = historyVerdict({ slots: 0, blockSeconds: bt.fastestSeconds }).slotsNeeded;
+    log(`Block time: ${bt.avgSeconds?.toFixed(3)} s average over ${bt.spanBlocks.toLocaleString()} blocks, ${bt.recentSeconds?.toFixed(3)} s over the last ${bt.recentBlocks.toLocaleString()}. ` +
+      `A 30-minute price average safe against trading in every block needs ${need.toLocaleString()} history slots per pool (with a 25% margin); the audited rule asks for 1,801.`);
+  } else {
+    log(`Block time: not measured (${bt.error || "no data"}).`);
+  }
   for (const p of r.problems) log(`PROBLEM  ${p}`);
+  const historyLine = (h) => {
+    if (!h) return "     history: unreadable";
+    const m = (x) => (x === undefined ? "?" : x >= 7200 ? `${(x / 3600).toFixed(1)} h` : `${(x / 60).toFixed(1)} min`);
+    return `     history: reaches back ${m(h.oldestAgeSeconds)} now${h.nowOk === false ? " (LESS THAN 30 MIN: the price cannot be read now)" : ""}; ` +
+      `if traded every block, ${m(h.worstCaseSeconds)}` +
+      (h.worstOk === false ? `  ->  TOO SHORT: grow to ${h.slotsNeeded.toLocaleString()} slots (+${h.growBy.toLocaleString()})` : h.worstOk ? "  ->  OK" : "");
+  };
+  if (r.wethPools && r.wethPools.length) {
+    log("\n=== WETH/USDG (WETH is a holding; USDG's market check reads this pool) ===");
+    for (const p of r.wethPools) {
+      log(`  V3 WETH/USDG  ${p.fee / 1e4}%  liquidity ${p.liquidity}  history ${p.historySlots} slots`);
+      log(historyLine(p.history));
+      if (p.quotes.length) log("     sell " + p.quotes.map((q) => q.failed ? `$${q.usd / 1000}k: no quote`
+        : q.outUsd !== undefined && !Number.isNaN(q.costPct) ? `$${q.usd / 1000}k: cost ${q.costPct.toFixed(2)}%` : `$${q.usd / 1000}k: out ${q.amountOut}`).join("  |  "));
+    }
+  }
   for (const t of r.results) {
     log(`\n=== ${t.ticker} (${t.symbol}) at $${t.priceUsd.toFixed(2)}; feed updated ${t.feedAgeHours.toFixed(1)} h ago ===`);
     if (t.pools.length === 0) { log("  no pools found"); continue; }
@@ -339,6 +451,7 @@ function report(r, log = console.log) {
       const feeTxt = p.version === "V4" ? (p.dynamicFee ? `dynamic fee (now ${p.lpFee / 1e4}%)` : `${p.fee / 1e4}%`) : `${p.fee / 1e4}%`;
       log(`  ${p.version} ${t.ticker}/${p.quote}  ${feeTxt}  liquidity ${p.liquidity}` +
         (p.version === "V3" ? `  history ${p.historySlots} slots` : `  pool ${p.poolId.slice(0, 10)}…`));
+      if (p.version === "V3") log(historyLine(p.history));
       if (p.version === "V4") {
         log(`     hook: ${BigInt(p.hooks) === 0n ? "none" : p.hooks}  ->  ${p.hookClass}` +
           (p.hookFlags.length ? `  [${p.hookFlags.join(", ")}]` : "") + (p.hookUpgradeable ? "  UPGRADEABLE PROXY" : ""));
@@ -372,4 +485,4 @@ if (require.main === module) {
   main().catch((e) => { console.error(e.shortMessage || e.message); process.exitCode = 1; });
 }
 
-module.exports = { survey, report, findV4Pools, setRequestTimeout, poolId, sortedKey, hookPermissions, wethUsdFromSqrt, UNI, QUOTES, STOCKS };
+module.exports = { survey, report, findV4Pools, setRequestTimeout, poolId, sortedKey, hookPermissions, wethUsdFromSqrt, measureBlockTime, historyVerdict, poolHistory, UNI, QUOTES, STOCKS };

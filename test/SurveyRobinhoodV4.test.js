@@ -1,7 +1,9 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
-const { mine } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
-const { survey, findV4Pools, setRequestTimeout, poolId, sortedKey, hookPermissions, wethUsdFromSqrt, UNI } = require("../scripts/survey-robinhood-v4");
+const { mine, time } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
+const { survey, findV4Pools, setRequestTimeout, poolId, sortedKey, hookPermissions, wethUsdFromSqrt, measureBlockTime, historyVerdict, poolHistory, UNI } = require("../scripts/survey-robinhood-v4");
+const FACTORY_ARTIFACT = require("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json");
+const POOL_ARTIFACT = require("@uniswap/v3-core/artifacts/contracts/UniswapV3Pool.sol/UniswapV3Pool.json");
 
 /**
  * Aggregator build step 3b research: the helpers inside
@@ -118,6 +120,68 @@ describe("survey-robinhood-v4.js helpers (step 3b research)", function () {
       const tight = await findV4Pools(ethers.provider, [T1, T2], from, to, { maxSearches: 1, chunk: 1_000_000 });
       expect(tight.covered).to.equal(false);
       expect(tight.stopped).to.match(/search budget of 1 used up/);
+    });
+  });
+
+  describe("block time and price-history coverage (added 29 Nov 2026)", function () {
+    it("works out what a pool's history would cover if someone traded in every block, and the slots it needs", function () {
+      // Robinhood-like: 0.1 s blocks. 7,200 slots cover only 12 minutes of trading in every block.
+      const fast = historyVerdict({ slots: 7200, oldestAgeSeconds: 4 * 3600, blockSeconds: 0.1 });
+      expect(fast.worstCaseSeconds).to.be.closeTo(720, 1e-9);
+      expect(fast.nowOk).to.equal(true);            // fine today, because the pool is quiet
+      expect(fast.worstOk).to.equal(false);         // but an attacker could cycle it
+      expect(fast.slotsNeeded).to.equal(22501);     // 1,800 s / 0.1 s x 1.25, plus one
+      expect(fast.growBy).to.equal(22501 - 7200);
+      // Ethereum-like: 12 s blocks. The audited 1,801 slots reach far beyond 30 minutes.
+      const slow = historyVerdict({ slots: 1801, oldestAgeSeconds: 6 * 3600, blockSeconds: 12 });
+      expect(slow.worstOk).to.equal(true);
+      expect(slow.growBy).to.equal(0);
+      // History that does not reach 30 minutes back right now: the price cannot be read now.
+      expect(historyVerdict({ slots: 50, oldestAgeSeconds: 600, blockSeconds: 2 }).nowOk).to.equal(false);
+    });
+
+    it("measures time per block over a long and a recent span, and keeps the faster", async function () {
+      const blocks = (secs) => ({ getBlock: async (n) => ({ timestamp: Math.floor(n * secs(n)) }) });
+      const steady = await measureBlockTime(blocks(() => 0.25), 2_000_000);
+      expect(steady.avgSeconds).to.be.closeTo(0.25, 1e-6);
+      expect(steady.fastestSeconds).to.be.closeTo(0.25, 1e-6);
+      // A chain that sped up recently: the recent span decides.
+      const fake = { getBlock: async (n) => ({ timestamp: n <= 1_999_000 ? n : 1_999_000 + (n - 1_999_000) * 0.1 }) };
+      const sped = await measureBlockTime(fake, 2_000_000);
+      expect(sped.recentSeconds).to.be.closeTo(0.1, 1e-6);
+      expect(sped.fastestSeconds).to.be.closeTo(0.1, 1e-6);
+      expect(sped.avgSeconds).to.be.greaterThan(0.9);
+    });
+
+    it("reads a real V3 pool's oldest history record, before and after the ring wraps", async function () {
+      const [deployer] = await ethers.getSigners();
+      const Mock = await ethers.getContractFactory("MockERC20");
+      const a = await Mock.deploy("A", "A", 18), b = await Mock.deploy("B", "B", 18);
+      const factory = await new ethers.ContractFactory(FACTORY_ARTIFACT.abi, FACTORY_ARTIFACT.bytecode, deployer).deploy();
+      await factory.createPool(await a.getAddress(), await b.getAddress(), 3000);
+      const poolAddr = await factory.getPool(await a.getAddress(), await b.getAddress(), 3000);
+      const pool = new ethers.Contract(poolAddr, POOL_ARTIFACT.abi, deployer);
+      await pool.initialize(2n ** 96n);                         // writes the first record
+      const t0 = await time.latest();
+      await pool.increaseObservationCardinalityNext(3);
+      const lp = await (await ethers.getContractFactory("UniswapLiquidityHelper")).deploy();
+      for (const t of [a, b]) await t.mint(await lp.getAddress(), 10n ** 30n);
+      const write = async () => { await time.increase(600); await lp.addFullRangeLiquidity(poolAddr, 10n ** 18n); };
+      const read = async () => {
+        const p = new ethers.Contract(poolAddr, ["function slot0() view returns (uint160, int24, uint16 observationIndex, uint16 observationCardinality, uint16, uint8, bool)",
+          "function observations(uint256) view returns (uint32 blockTimestamp, int56, uint160, bool initialized)"], deployer);
+        return poolHistory(p, await p.slot0(), await time.latest(), 1);
+      };
+      await write();                                            // the first mint only switches the 3 slots on
+      let h = await read();
+      expect(h.oldestAgeSeconds).to.equal((await time.latest()) - t0);   // not wrapped: the record from initialisation
+      for (let i = 0; i < 4; i++) await write();                // 4 more records into 3 slots: the ring has wrapped
+      h = await read();
+      expect(h.slots).to.equal(3);
+      expect(h.oldestAgeSeconds).to.be.lessThan((await time.latest()) - t0);
+      expect(h.oldestAgeSeconds).to.be.at.least(1200);          // the oldest live record is two writes back
+      expect(h.worstCaseSeconds).to.equal(3);                   // 3 slots x 1 s blocks
+      expect(h.worstOk).to.equal(false);
     });
   });
 });
