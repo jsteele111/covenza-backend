@@ -45,6 +45,15 @@
  *       0.5% gap; the size cap is not above the recorded one; and the
  *       held token can be priced now (if not, purchases and settlement wait).
  *
+ * READINESS ITEM 28 (decision 29 Nov 2026). On a production network the check
+ * passes only if the operator types, for that run, that the timelock watcher
+ * runs on an always-on server and not only on Jamie's PC:
+ *   $env:CONFIRM_WATCHER="WATCHER ALWAYS-ON CONFIRMED"
+ * It must be typed exactly, capitals included, and is refused if stored in the
+ * network's environment file. The script cannot see the server, so this is a
+ * forced stop at launch, not proof: what "always-on" means is set out in
+ * MAINNET-READINESS.md item 28. A scheduled run must set it too, or it fails.
+ *
  * Usage:
  *   npx hardhat run scripts/check-carry-config.js --network mainnet
  *   npx hardhat run scripts/check-carry-config.js --network sepolia
@@ -56,7 +65,8 @@
 const fs = require("fs");
 const path = require("path");
 const { TIERS } = require("./deploy-ethereum-carry");
-const { calibrationProblem } = require("./lib/production-guards");
+const { calibrationProblem, isProduction } = require("./lib/production-guards");
+const { envFileFor } = require("./lib/production-env");
 const { checkPoolHistory } = require("./lib/pool-history");
 
 const DEFAULT_ADDRESSES_PATH = path.join(__dirname, "..", "deployed-addresses.json");
@@ -342,6 +352,33 @@ async function checkRoutedConfig({ ethers, runner, record, pairsConfig }) {
   return { ok: checks.every((c) => c.ok), checks, exposure: base.exposure };
 }
 
+const WATCHER_PHRASE = "WATCHER ALWAYS-ON CONFIRMED";
+
+/**
+ * Readiness item 28: on a production network, CONFIRM_WATCHER must be typed
+ * for this run as exactly WATCHER_PHRASE, and must not be stored in the
+ * network's environment file. Returns a result in the same shape as the
+ * other checks, so report() prints it.
+ */
+function checkWatcherConfirmation({ network, env = process.env, envFile }) {
+  const check = (ok, detail) => ({ ok, checks: [{ id: "W1", ok, title: "Always-on timelock watcher confirmed (readiness item 28)", detail }] });
+  if (!isProduction(network)) return { required: false, ...check(true, `${network} is not a production network: not required.`) };
+  if (envFile && fs.existsSync(envFile)) {
+    const parsed = require("dotenv").parse(fs.readFileSync(envFile));
+    if (Object.prototype.hasOwnProperty.call(parsed, "CONFIRM_WATCHER")) {
+      return { required: true, ...check(false, `CONFIRM_WATCHER is stored in ${path.basename(envFile)}. Remove it: it must be typed in the terminal for each run.`) };
+    }
+  }
+  const typed = env.CONFIRM_WATCHER;
+  if (!typed) {
+    return { required: true, ...check(false, `Not confirmed. Only once the watcher runs on an always-on server (MAINNET-READINESS.md item 28), type for this run: $env:CONFIRM_WATCHER="${WATCHER_PHRASE}"`) };
+  }
+  if (typed !== WATCHER_PHRASE) {
+    return { required: true, ...check(false, `CONFIRM_WATCHER is "${typed}". It must be exactly "${WATCHER_PHRASE}", capitals included.`) };
+  }
+  return { required: true, ...check(true, "Confirmed for this run by the operator. The script cannot see the server: this is the operator's word.") };
+}
+
 function report(result, log = console.log) {
   for (const c of result.checks) log(`${c.ok ? "PASS" : "FAIL"}  ${c.id.padEnd(10)} ${c.title}\n                 ${c.detail}`);
   log(result.ok ? "\nAll checks pass." : `\n${result.checks.filter((c) => !c.ok).length} check(s) FAILED.`);
@@ -375,6 +412,12 @@ async function main() {
     report(result);
     failed = failed || !result.ok;
   }
+  const watcher = checkWatcherConfirmation({ network, envFile: envFileFor(network, path.join(__dirname, "..")) });
+  if (watcher.required) {
+    console.log("\n--- Launch requirement ---");
+    report(watcher);
+    failed = failed || !watcher.ok;
+  }
   if (failed) process.exitCode = 1;
 }
 
@@ -382,4 +425,4 @@ if (require.main === module) {
   main().catch((e) => { console.error(e.message || e); process.exitCode = 1; });
 }
 
-module.exports = { checkCarryConfig, checkRoutedConfig, loadPairs, report };
+module.exports = { checkCarryConfig, checkRoutedConfig, checkWatcherConfirmation, WATCHER_PHRASE, loadPairs, report };

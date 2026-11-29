@@ -15,6 +15,10 @@ in their own section at the end. Two were HIGH and are fixed. One of them
 timelocked, but the same reserves could still leave instantly by another
 route. Item 2 is annotated accordingly rather than quietly rewritten.
 
+**Launch requirement, 29 November 2026:** item 28, at the end, is OPEN and
+MANDATORY before any lender or borrower can use Covenza on a mainnet: the
+timelock watcher must run on an always-on server, not only on Jamie's PC.
+
 Item 5's fix caught something the review did not: `TIMELOCK_DELAY` defaults to
 zero, introduced by the fix for items 2, 4 and 6 an hour earlier. Shipped to
 mainnet it would have deployed timelocks that queue and execute in the same
@@ -1153,3 +1157,68 @@ In-scope size after this pass: **2,129 nSLOC** (2,040 written for Covenza plus
   after the audit.
 - **Fresh clone**: install, 361 Hardhat tests, 10 Foundry tests, 2,129 nSLOC
   and the README's per-file and per-suite figures all match.
+
+
+# Launch requirement — 29 November 2026
+
+## 28. The timelock watcher runs only on Jamie's PC — MANDATORY BEFORE USERS — **OPEN**
+
+**The problem.** Every change that could hurt a lender or borrower is
+timelocked: it is announced, then waits out the delay before it can take
+effect. The delay protects users only if someone sees the announcement in time
+to act. `scripts/timelock-watch.js` is what sees it: it raises an alert on
+every announcement, and 🚨 on any it does not find in our pending record or on
+any aggregator approval. Today it runs under pm2 on Jamie's PC. If that PC is
+off, asleep or offline for the length of the delay, a hostile change could be
+announced and carried out with nobody alerted.
+
+**The requirement (decision 29 November 2026).** Before any lender or borrower
+can use Covenza on a mainnet, the watcher must run on an always-on server that
+does not depend on Jamie's PC. The PC keeps running its own copy as a second
+watcher. This applies to every mainnet: Ethereum carry, the routed product and
+Robinhood Chain. Today the two copies' messages would look identical, so the
+server setup includes a small change giving each copy its own name in its
+messages; without it, the 7-day record below cannot show which copy sent
+what.
+
+**Closed only when all of these are true:**
+
+1. The server watcher has run for at least 7 days without a gap.
+2. A deliberate test alert has reached Jamie from the server.
+3. Cutting the server's blockchain connection (a wrong RPC URL for one run)
+   produced the watcher's ⚠️ "checks failed in a row" alert, and the daily
+   "Still watching" message has arrived from the server on each of the 7
+   days. The watcher has no other alarm: if the server itself stops,
+   nothing is sent, and the only sign is that the daily message does not
+   arrive. Jamie checks for it each day; the PC copy covers the gap until
+   he does. (An outside "dead man's switch" that alerts when the daily
+   message is missing would close this gap; not chosen yet.)
+4. The server holds no wallet key: only the RPC URL and the alert channel's
+   token. The watcher sends nothing, so it needs nothing more.
+5. There is a written step for copying the pending-change record
+   (`pending-timelock.json`) to the server whenever a timelocked change is
+   queued. A stale copy errs the safe way (an expected change is flagged as
+   unexpected), but alerts that are often wrong stop being read.
+
+**Enforced at launch.** On a production network `check-carry-config.js`
+passes only if, for that run, the operator types
+`$env:CONFIRM_WATCHER="WATCHER ALWAYS-ON CONFIRMED"` (exactly, capitals
+included; refused if stored in the network's environment file). The script
+cannot see the server, so this is a forced stop at the moment of launch, not
+proof: the list above is what the phrase confirms. Test:
+`WatcherConfirmation.test.js`. The Ethereum Deployment Plan (v5, section 6)
+places the setup two weeks before launch and holds back the first lender
+offers until this item is closed.
+
+**Options considered (29 November 2026), none chosen yet:**
+
+- A small rented server in Sydney (DigitalOcean, Vultr or AWS Lightsail),
+  about US$4–7 a month. Recommended: full control, flat cost, and no third
+  party needs access to the code repository. About an hour's one-off setup.
+- A managed platform (Railway, Render): no server to manage, but it usually
+  deploys from GitHub, so a third party gets access to the private
+  repository, and the bill is metered.
+- A hosted monitoring service (Tenderly): an independent extra line, not a
+  replacement. Its alerts are on a paid plan priced through sales, and it
+  does not know our pending record, so it cannot tell an expected change
+  from an unexpected one.
