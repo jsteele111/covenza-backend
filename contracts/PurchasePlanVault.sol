@@ -2,18 +2,21 @@
 pragma solidity ^0.8.24;
 
 import "./PlanAssetSettings.sol";
+import "./InsurancePool.sol";
 import "./interfaces/IERC20.sol";
 import "./interfaces/IPriceRouter.sol";
 import "./interfaces/ISwapExecutor.sol";
 import "./libraries/SafeTransfer.sol";
 
-/// @dev What the vault reads from the shared AssetRegistry: the entry limit.
+/// @dev What the vault reads from the shared AssetRegistry: the entry limit
+///      for the day-0 purchase, and the sale tolerance after a default.
 interface IEntryLimit {
     function maxEntryImpactBps() external view returns (uint256);
+    function twapToleranceBps() external view returns (uint256);
 }
 
 /**
- * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build step 2)
+ * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build steps 2 and 3)
  * @notice One buyer's Purchase Plan: buys the asset on day 0 with the down
  *         payment and the loan together, holds it while the buyer pays weekly
  *         instalments, and delivers it when the plan is paid off.
@@ -31,14 +34,30 @@ interface IEntryLimit {
  *              blocked by its issuer) is held for its owner to claim; it never
  *              stops the plan.
  *
- *         STEP 2 COVERS THE HAPPY PATH ONLY. Default, sale and the reserve
- *         are step 3; paused due dates, in-kind payment and revoked identity
- *         are step 4. Until then, an instalment unpaid after the grace period
- *         simply cannot be paid; nothing else happens.
+ *         STEP 3 (decisions of 30 November 2026): default and sale.
+ *           1. Once an instalment is unpaid at the end of the grace period,
+ *              anyone may call sell(): the plan defaults and the asset is sold
+ *              in the same transaction. Interest stops at the end of the
+ *              grace period; no late fee is charged on a default.
+ *           2. The buyer or the lender may sell through an aggregator route
+ *              of their choice, but it must pay at least what the approved
+ *              pool would (simulated). Anyone else sells through the approved
+ *              pool and earns the keeper bounty. Every sale must reach the
+ *              reference price less the registry's tolerance; while the price
+ *              cannot be read, the sale waits.
+ *           3. Payment order: lender (balance and interest), keeper bounty,
+ *              protocol fee, buyer. The bounty comes only from what is left
+ *              after the lender.
+ *           4. The reserve covers lost PRINCIPAL only, never interest, up to
+ *              the asset's reserve limit (10% of the purchase price).
+ *           5. Any surplus goes to the buyer (held for them if a token refuses
+ *              it). The buyer never owes more: no recourse.
+ *         Paused due dates, payment in the asset and revoked identity are
+ *         step 4.
  *
- *         THE ASSET CANNOT BE TRADED. There is no swap function after day 0.
- *         The asset leaves the vault only by delivery to the buyer (and, from
- *         step 3, by a sale after default).
+ *         THE BUYER CANNOT TRADE THE ASSET. There is no swap function during
+ *         the plan. The asset leaves the vault only by delivery to the buyer,
+ *         or by the sale after a default.
  *
  *         Each plan is a minimal-proxy clone of one template. The price
  *         module, swap module and registry are fixed into the template's
@@ -53,6 +72,8 @@ contract PurchasePlanVault {
     IPriceRouter  public immutable PRICE_ROUTER;
     ISwapExecutor public immutable SWAP_EXECUTOR;
     IEntryLimit   public immutable REGISTRY;
+    /// @notice The Purchase Plan's own protection reserve.
+    InsurancePool public immutable RESERVE;
 
     uint256 private constant YEAR = 365 days;
     uint256 private constant BPS  = 10000;
@@ -61,7 +82,7 @@ contract PurchasePlanVault {
     // The plan
     // ------------------------------------------------------------------
 
-    enum State { None, Active, PaidOff }
+    enum State { None, Active, PaidOff, Sold }
 
     /// @notice Who and what, set by the factory at the start.
     struct Parties {
@@ -106,6 +127,20 @@ contract PurchasePlanVault {
     uint256 public lateFeesPaid;
     uint256 public protocolFeesPaid;
 
+    /// @notice The outcome of a sale after default, for the lens and the record.
+    struct SaleOutcome {
+        uint256 soldFor;          // what the asset fetched, in the loan currency
+        uint256 owedToLender;     // balance plus interest to the end of the grace period
+        uint256 lenderFromSale;   // paid to the lender from the sale itself
+        uint256 reserveDrawn;     // paid by the reserve (including any it holds for the lender)
+        uint256 bounty;           // paid to the keeper
+        uint256 protocolFee;      // share of the interest received, to the treasury
+        uint256 buyerReceived;    // surplus to the buyer
+        address soldBy;
+        address via;              // route target; zero is the approved pool
+    }
+    SaleOutcome public sale;
+
     /// @notice Payments a token refused, held for their owner: token => owner => amount.
     mapping(address => mapping(address => uint256)) public owed;
 
@@ -123,6 +158,12 @@ contract PurchasePlanVault {
     event Delivered(address indexed buyer, uint256 amount);
     event PaymentDeferred(address indexed token, address indexed to, uint256 amount);
     event Claimed(address indexed token, address indexed to, uint256 amount);
+    event Defaulted(uint8 indexed instalment, uint256 graceEnded);
+    event SoldAfterDefault(address indexed soldBy, address indexed via, uint256 soldFor, uint256 toLender,
+        uint256 reserveDrawn, uint256 bounty, uint256 protocolFee, uint256 toBuyer);
+
+    /// @dev Carries a simulated sale's output out of a call that always reverts.
+    error ExitQuote(uint256 amountOut);
 
     // ------------------------------------------------------------------
     // Template
@@ -144,10 +185,12 @@ contract PurchasePlanVault {
 
     /// @dev Locks the template: it gets a non-zero factory, so it can never
     ///      be initialised. Clones start with factory == address(0).
-    constructor(address _priceRouter, address _swapExecutor, address _registry) {
+    constructor(address _priceRouter, address _swapExecutor, address _registry, address _reserve) {
         require(_priceRouter != address(0) && _priceRouter.code.length > 0,   "Invalid price router");
         require(_swapExecutor != address(0) && _swapExecutor.code.length > 0, "Invalid swap executor");
         require(_registry != address(0) && _registry.code.length > 0,         "Invalid registry");
+        require(_reserve != address(0) && _reserve.code.length > 0,           "Invalid reserve");
+        RESERVE       = InsurancePool(_reserve);
         PRICE_ROUTER  = IPriceRouter(_priceRouter);
         SWAP_EXECUTOR = ISwapExecutor(_swapExecutor);
         REGISTRY      = IEntryLimit(_registry);
@@ -222,7 +265,7 @@ contract PurchasePlanVault {
      * @notice Pays the next instalment. The buyer approves exactly the amount
      *         nextInstalment() shows. Paying before the due date costs the
      *         same; paying within the grace period adds the late fee; after
-     *         the grace period it is refused (default is step 3).
+     *         the grace period it is refused: the plan is in default.
      */
     function payInstalment() external onlyBuyer nonReentrant {
         require(state == State.Active, "Plan is not active");
@@ -252,6 +295,60 @@ contract PurchasePlanVault {
         uint256 fee = _collectAndPay(principalPart, interest, lateFee);
         emit PaidOffEarly(principalPart, interest, lateFee, fee);
         _deliver();
+    }
+
+    // ------------------------------------------------------------------
+    // Default and sale
+    // ------------------------------------------------------------------
+
+    /**
+     * @notice Sells the asset after a default and pays everyone in order.
+     *         Callable by anyone once an instalment is unpaid at the end of
+     *         the grace period; the plan defaults in the same transaction.
+     * @param route   Zero target for the approved pool. Only the buyer or the
+     *                lender may name an aggregator, and it must pay at least
+     *                what the approved pool would.
+     * @param minOut  The least the caller accepts. The reference price less
+     *                the registry's tolerance applies whatever is asked.
+     */
+    function sell(Route calldata route, uint256 minOut) external nonReentrant {
+        require(state == State.Active, "Plan is not active");
+        uint8 missed = instalmentsPaid + 1;
+        uint256 graceEnd = dueDate(missed) + _terms.plan.gracePeriod;
+        require(block.timestamp > graceEnd, "Not in default");
+
+        bool party = msg.sender == buyer || msg.sender == lender;
+        require(party || route.target == address(0), "Only the buyer or lender may choose a route");
+
+        emit Defaulted(missed, graceEnd);
+        uint256 soldFor = _sellAsset(route, minOut);
+
+        // Interest runs to the end of the grace period, never beyond.
+        uint256 owedTotal = balance + _interest(balance, graceEnd - dueDate(instalmentsPaid));
+        _settle(soldFor, owedTotal, party ? 0 : _bounty(graceEnd), route.target);
+    }
+
+    /// @notice Internal use only: sells through `route` and reverts with the
+    ///         output, so nothing persists. External only because try/catch
+    ///         needs an external call.
+    function simulateSale(uint256 amount, Route calldata route) external {
+        require(msg.sender == address(this), "Only the vault itself");
+        // An outside contract runs inside this call. Its revert data must never
+        // reach _simulateSale, or it could forge a quote: every failure becomes
+        // ExitQuote(0), and only the vault's own measurement reports a result.
+        uint256 before = IERC20(loanAsset).balanceOf(address(this));
+        uint256 heldBefore = IERC20(asset).balanceOf(address(this));
+        SafeTransfer.safeTransfer(asset, address(SWAP_EXECUTOR), amount);
+        try SWAP_EXECUTOR.execute(asset, loanAsset, amount, route) {} catch { revert ExitQuote(0); }
+        if (heldBefore - IERC20(asset).balanceOf(address(this)) != amount) { revert ExitQuote(0); }
+        revert ExitQuote(IERC20(loanAsset).balanceOf(address(this)) - before);
+    }
+
+    /// @notice The keeper bounty if a keeper sold now (zero before default).
+    function bountyNow() external view returns (uint256) {
+        if (state != State.Active) { return 0; }
+        uint256 graceEnd = dueDate(instalmentsPaid + 1) + _terms.plan.gracePeriod;
+        return block.timestamp > graceEnd ? _bounty(graceEnd) : 0;
     }
 
     /// @notice Collects a payment that a token refused to deliver earlier.
@@ -343,6 +440,90 @@ contract PurchasePlanVault {
         require(bought >= (refOut * (BPS - maxImpactBps)) / BPS, "Execution too far below the reference price");
 
         assetHeld = bought;
+    }
+
+    /// @dev Sells all the asset held. Refuses an unreadable price, a sale
+    ///      below the reference price less tolerance, a partial fill, and a
+    ///      party's route that pays less than the approved pool would.
+    function _sellAsset(Route calldata route, uint256 minOut) internal returns (uint256 soldFor) {
+        uint256 amount = assetHeld;
+        (bool ok, uint256 ref) = PRICE_ROUTER.quote(asset, loanAsset, amount);
+        require(ok && ref > 0, "Price unavailable");
+        uint256 floor = (ref * (BPS - REGISTRY.twapToleranceBps())) / BPS;
+        if (minOut > floor) { floor = minOut; }
+        if (route.target != address(0)) {
+            uint256 viaPool = _simulateSale(amount, Route(address(0), ""));
+            if (viaPool > floor) { floor = viaPool; }
+        }
+
+        uint256 cashBefore = IERC20(loanAsset).balanceOf(address(this));
+        uint256 heldBefore = IERC20(asset).balanceOf(address(this));
+        SafeTransfer.safeTransfer(asset, address(SWAP_EXECUTOR), amount);
+        SWAP_EXECUTOR.execute(asset, loanAsset, amount, route);
+        emit RouteUsed(route.target);
+
+        require(heldBefore - IERC20(asset).balanceOf(address(this)) == amount, "Sale did not sell the whole holding");
+        soldFor = IERC20(loanAsset).balanceOf(address(this)) - cashBefore;
+        require(soldFor >= floor, "Sale below the minimum price");
+        assetHeld = 0;
+    }
+
+    function _simulateSale(uint256 amount, Route memory route) internal returns (uint256 out) {
+        try this.simulateSale(amount, route) {
+            revert("Sale simulation did not revert");
+        } catch (bytes memory reason) {
+            if (reason.length == 36 && bytes4(reason) == ExitQuote.selector) {
+                assembly { out := mload(add(reason, 36)) }
+            }
+        }
+    }
+
+    /// @dev Pays out a sale: lender, keeper bounty, protocol fee, buyer.
+    ///      Proceeds repay principal first, then interest; the reserve covers
+    ///      a principal shortfall up to the asset's limit, never interest.
+    function _settle(uint256 soldFor, uint256 owedTotal, uint256 bountyDue, address via) internal {
+        uint256 principalOwed = balance;
+        uint256 fromSale = soldFor < owedTotal ? soldFor : owedTotal;
+        uint256 rest = soldFor - fromSale;
+
+        uint256 drawn;
+        uint256 drawnPaid;
+        if (soldFor < principalOwed) {
+            uint256 shortfall = principalOwed - soldFor;
+            uint256 limit = (purchasePrice * _terms.asset.reserveLimitBps) / BPS;
+            if (shortfall > limit) { shortfall = limit; }
+            uint256 deferred;
+            (drawnPaid, deferred) = RESERVE.draw(loanAsset, shortfall, purchasePrice, lender);
+            drawn = drawnPaid + deferred;   // a deferred draw is held by the reserve for the lender
+        }
+
+        uint256 bounty = bountyDue < rest ? bountyDue : rest;
+        rest -= bounty;
+
+        // The protocol fee is its share of the interest the lender receives
+        // from the sale, as on every instalment.
+        uint256 interestReceived = fromSale > principalOwed ? fromSale - principalOwed : 0;
+        uint256 fee = (interestReceived * _terms.plan.protocolFeeBps) / BPS;
+
+        balance = 0;
+        state = State.Sold;
+        interestPaid += interestReceived;
+        protocolFeesPaid += fee;
+        sale = SaleOutcome(soldFor, owedTotal, fromSale, drawn, bounty, fee, rest, msg.sender, via);
+
+        _pay(loanAsset, lender, fromSale + drawnPaid - fee);
+        _pay(loanAsset, treasury, fee);
+        _pay(loanAsset, msg.sender, bounty);
+        _pay(loanAsset, buyer, rest);
+        emit SoldAfterDefault(msg.sender, via, soldFor, fromSale + drawn - fee, drawn, bounty, fee, rest);
+    }
+
+    /// @dev Grows from the end of the grace period at the plan's hourly rate,
+    ///      up to its cap, as a share of the purchase price.
+    function _bounty(uint256 graceEnd) internal view returns (uint256) {
+        uint256 bps = ((block.timestamp - graceEnd) * _terms.plan.bountyRatePerHourBps) / 1 hours;
+        if (bps > _terms.plan.bountyCapBps) { bps = _terms.plan.bountyCapBps; }
+        return (purchasePrice * bps) / BPS;
     }
 
     function _interest(uint256 onBalance, uint256 seconds_) internal view returns (uint256) {

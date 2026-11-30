@@ -3,7 +3,8 @@ const { ethers } = require("hardhat");
 const { loadFixture, time } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
 
 /**
- * Purchase Plan build step 2: the plan vault's happy path.
+ * Purchase Plan build steps 2 and 3: the plan vault's happy path, then
+ * default, sale, the payment order and the reserve draw.
  *
  * Uses the product note's bitcoin example: a $10,000 purchase at $60,000,
  * $1,500 down (15%), an $8,500 loan at 10% a year, three weekly instalments.
@@ -13,8 +14,14 @@ const { loadFixture, time } = require("@nomicfoundation/hardhat-toolbox/network-
  * Decisions of 30 November 2026: only the buyer pays; each instalment is a
  * fixed amount; the grace period adds the $10 late fee and no interest; a
  * payment a token refuses is held for its owner.
+ *
+ * Step 3 (same day): anyone may sell once the grace period ends; interest
+ * stops then; the parties may choose a route that pays at least the approved
+ * pool; order lender, bounty, protocol fee, buyer; the reserve covers lost
+ * principal only, up to 10% of the purchase price; the buyer gets any
+ * surplus and never owes more. Sales cost 0.3%, as in the note.
  */
-describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
+describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
   const DAY = 24n * 60n * 60n;
   const WEEK = 7n * DAY;
   const USDC = (n) => BigInt(Math.round(n * 100)) * 10_000n;  // dollars, to the cent
@@ -37,6 +44,15 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
     const registry = await (await ethers.getContractFactory("MockPlanRegistry")).deploy();
     const prices = await (await ethers.getContractFactory("MockPriceRouter")).deploy();
     const exec = await (await ethers.getContractFactory("MockSwapExecutor")).deploy();
+    const starter = await (await ethers.getContractFactory("MockPlanStarter")).deploy();
+
+    // The Purchase Plan's own reserve: wired to the factory (here the starter),
+    // a draw cap above every asset's limit (the vault applies the asset's own),
+    // and draws paid in order until empty (design sheet decision 2).
+    const reserve = await (await ethers.getContractFactory("InsurancePool")).deploy(deployer.address, 2000, 0);
+    await reserve.queueSetVaultFactory(starter);
+    await reserve.setVaultFactory(starter);
+    await reserve.setMaxDrawShareBps(10000);
 
     // Reference price: 1 cbBTC (here 6 decimals) = $60,000.
     await prices.setRate(cbbtc, usdc, 60_000n * 1_000_000n, 1_000_000n);
@@ -45,10 +61,12 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
     await cbbtc.mint(exec, 1_000n * 1_000_000n);
     await registry.setPool(cbbtc, usdc, 500);
 
-    const template = await (await ethers.getContractFactory("PurchasePlanVault")).deploy(prices, exec, registry);
-    const starter = await (await ethers.getContractFactory("MockPlanStarter")).deploy();
+    const template = await (await ethers.getContractFactory("PurchasePlanVault")).deploy(prices, exec, registry, reserve);
 
     await usdc.mint(deployer, USDC(1_000_000));
+    await usdc.mint(exec, USDC(1_000_000));           // the pool's cash side, for sales
+    await usdc.connect(deployer).approve(reserve, ethers.MaxUint256);
+    await reserve.fund(usdc, USDC(50_000));
     await usdc.mint(buyer, USDC(100_000));
     await usdc.connect(deployer).approve(starter, ethers.MaxUint256);
 
@@ -64,9 +82,19 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
       await usdc.connect(buyer).approve(vault, ethers.MaxUint256);
       return vault;
     }
-    return { deployer, buyer, lender, treasury, other, usdc, cbbtc, registry, prices, exec, template, starter, start };
+    // Moves the market: the reference price, and the pool's sale price 0.3% below it.
+    async function setPrice(dollars) {
+      await prices.setRate(cbbtc, usdc, BigInt(dollars) * 1_000_000n, 1_000_000n);
+      await exec.setFallback(usdc, cbbtc, 10_000n, BigInt(dollars) * 9_970n);
+    }
+    return { deployer, buyer, lender, treasury, other, usdc, cbbtc, registry, prices, exec, reserve,
+      template, starter, start, setPrice };
   }
   const deploy = () => deployWith();
+  // A loan currency that can block an address, as USDC can.
+  async function blockableUsdc() {
+    return deployWith(async () => (await ethers.getContractFactory("MockBlacklistToken")).deploy());
+  }
 
   // ------------------------------------------------------------------
   describe("Day 0: the purchase", function () {
@@ -128,7 +156,8 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
       const writes = template.interface.fragments
         .filter((f) => f.type === "function" && !["view", "pure"].includes(f.stateMutability))
         .map((f) => f.name).sort();
-      expect(writes).to.deep.equal(["claim", "initialize", "payInstalment", "payOff"]);
+      // sell() exists only for a default; simulateSale() can be called only by the vault itself.
+      expect(writes).to.deep.equal(["claim", "initialize", "payInstalment", "payOff", "sell", "simulateSale"]);
     });
   });
 
@@ -195,7 +224,7 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
       expect(await v.lateFeesPaid()).to.equal(USDC(10));
     });
 
-    it("after the grace period the instalment cannot be paid (default and sale are step 3)", async function () {
+    it("after the grace period the instalment cannot be paid: the plan is in default", async function () {
       const { start, buyer } = await loadFixture(deploy);
       const v = await start();
       await time.increaseTo((await v.dueDate(1)) + 2n * DAY + 1n);
@@ -278,12 +307,9 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
 
   // ------------------------------------------------------------------
   describe("A token that refuses a payment never stops the plan", function () {
-    async function blockable() {
-      return deployWith(async () => (await ethers.getContractFactory("MockBlacklistToken")).deploy());
-    }
 
     it("a blocked lender: the buyer still pays and the plan goes on; the lender claims later", async function () {
-      const { start, buyer, usdc, lender } = await loadFixture(blockable);
+      const { start, buyer, usdc, lender } = await loadFixture(blockableUsdc);
       const v = await start();
       await usdc.setBlacklisted(lender, true);
       await expect(v.connect(buyer).payInstalment()).to.emit(v, "PaymentDeferred");
@@ -311,11 +337,309 @@ describe("PurchasePlanVault (Purchase Plan step 2: happy path)", function () {
     });
 
     it("nobody else can claim what is held for someone", async function () {
-      const { start, buyer, usdc, lender, other } = await loadFixture(blockable);
+      const { start, buyer, usdc, lender, other } = await loadFixture(blockableUsdc);
       const v = await start();
       await usdc.setBlacklisted(lender, true);
       await v.connect(buyer).payInstalment();
       await expect(v.connect(other).claim(usdc)).to.be.revertedWith("Nothing owed");
+    });
+  });
+  // ==================================================================
+  // Step 3: default and sale
+  // ==================================================================
+
+  const POOL = { target: ethers.ZeroAddress, data: "0x" };
+  const DAY9 = 9n * DAY;   // end of week 1's grace period
+  // Interest to the end of week 1's grace: 9 days on $8,500 = $20.96.
+  const INTEREST_9_DAYS = (USDC(8_500) * 1000n * DAY9) / (10000n * 365n * DAY);
+  const OWED_WEEK1 = USDC(8_500) + INTEREST_9_DAYS;
+
+  async function defaultedWeek1(f, price) {
+    const v = await f.start();
+    await f.setPrice(price);
+    await time.increaseTo((await v.startedAt()) + DAY9 + 1n);
+    return v;
+  }
+
+  describe("Default: when a sale may happen", function () {
+    it("not until the grace period has ended, and then by anyone", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await time.increaseTo((await v.startedAt()) + DAY9 - 1n);
+      await expect(v.connect(f.other).sell(POOL, 0)).to.be.revertedWith("Not in default");
+      await time.increase(2n);
+      await expect(v.connect(f.other).sell(POOL, 0)).to.emit(v, "Defaulted").withArgs(1, (await v.startedAt()) + DAY9);
+      expect(await v.state()).to.equal(3); // Sold
+    });
+
+    it("never while the plan is up to date, and never twice", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await time.increaseTo(await v.dueDate(1));
+      await v.connect(f.buyer).payInstalment();
+      await time.increaseTo((await v.startedAt()) + DAY9 + 1n);   // week 1 paid; week 2 not yet due
+      await expect(v.connect(f.other).sell(POOL, 0)).to.be.revertedWith("Not in default");
+      await time.increaseTo((await v.dueDate(2)) + 2n * DAY + 1n);
+      await v.connect(f.lender).sell(POOL, 0);
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.be.revertedWith("Plan is not active");
+      await expect(v.connect(f.buyer).payInstalment()).to.be.revertedWith("Plan is not active");
+    });
+
+    it("waits while the price cannot be read", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 60_000);
+      await f.prices.setUnreadable(f.cbbtc, true);
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.be.revertedWith("Price unavailable");
+      await f.prices.setUnreadable(f.cbbtc, false);
+      await v.connect(f.lender).sell(POOL, 0);
+    });
+
+    it("refuses a sale below the reference price less the 2% tolerance", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 60_000);
+      await f.exec.setFallback(f.usdc, f.cbbtc, 10_000n, 60_000n * 9_790n); // the pool pays 2.1% under
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.be.revertedWith("Sale below the minimum price");
+    });
+
+    it("interest stops at the end of the grace period, however late the sale", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      await time.increase(3n * DAY);
+      await v.connect(f.lender).sell(POOL, 0);
+      expect((await v.sale()).owedToLender).to.equal(OWED_WEEK1);
+    });
+  });
+
+  describe("The note's scenarios, settled by the contract", function () {
+    it("5. misses week 1, price up 5%: sold for $10,458; lender $8,520.96; buyer $1,937.07; reserve nothing", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      const l0 = await f.usdc.balanceOf(f.lender);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      const r0 = await f.reserve.reserveOf(f.usdc);
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.emit(v, "SoldAfterDefault");
+
+      const s = await v.sale();
+      expect(s.soldFor).to.be.closeTo(USDC(10_458), USDC(0.05));
+      expect((await f.usdc.balanceOf(f.lender)) - l0).to.equal(OWED_WEEK1);
+      expect(OWED_WEEK1).to.be.closeTo(USDC(8_520.96), 10_000n);
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.be.closeTo(USDC(1_937.07), 10_000n);
+      expect(s.buyerReceived).to.equal(s.soldFor - OWED_WEEK1);
+      expect(await f.reserve.reserveOf(f.usdc)).to.equal(r0);
+      expect(await f.usdc.balanceOf(v)).to.equal(0n);
+      expect(await f.cbbtc.balanceOf(v)).to.equal(0n);
+    });
+
+    it("6. misses week 2, price down 12%: lender paid in full; buyer about $3,084 (the note's $3,067.89 is corrected)", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await time.increaseTo(await v.dueDate(1));
+      await v.connect(f.buyer).payInstalment();
+      await f.setPrice(52_800);
+      await time.increaseTo((await v.dueDate(2)) + 2n * DAY + 1n);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      await v.connect(f.lender).sell(POOL, 0);
+
+      const bal = USDC(8_500) - 2_833_333_333n;
+      const owed = bal + (bal * 1000n * DAY9) / (10000n * 365n * DAY);  // day 7 to day 16
+      const s = await v.sale();
+      expect(s.owedToLender).to.equal(owed);
+      expect(s.soldFor).to.be.closeTo(USDC(8_765), USDC(1));
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.be.closeTo(USDC(3_084), USDC(1));
+    });
+
+    it("7. misses week 1, price down 10%: sold for $8,964; lender paid in full; buyer $443.07", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 54_000);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      await v.connect(f.lender).sell(POOL, 0);
+      expect((await v.sale()).soldFor).to.be.closeTo(USDC(8_964), USDC(0.5));
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.be.closeTo(USDC(443.07), USDC(0.05));
+      expect((await v.sale()).reserveDrawn).to.equal(0n);
+    });
+
+    it("8. misses week 1, price down 25%: sold for $7,470; reserve pays $1,000; lender loses ~$30 of principal and the interest", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 45_000);
+      const l0 = await f.usdc.balanceOf(f.lender);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      const r0 = await f.reserve.reserveOf(f.usdc);
+      await v.connect(f.lender).sell(POOL, 0);
+
+      const s = await v.sale();
+      expect(s.soldFor).to.be.closeTo(USDC(7_470), USDC(0.05));
+      expect(s.reserveDrawn).to.equal(USDC(1_000));
+      expect(r0 - (await f.reserve.reserveOf(f.usdc))).to.equal(USDC(1_000));
+      const received = (await f.usdc.balanceOf(f.lender)) - l0;
+      expect(received).to.equal(s.soldFor + USDC(1_000));
+      expect(USDC(8_500) - received).to.be.closeTo(USDC(29.98), USDC(0.05));   // principal lost
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.equal(0n);           // nothing, and owes nothing
+      expect(await v.interestPaid()).to.equal(0n);                             // the reserve never pays interest
+    });
+
+    it("9. misses week 1, price down 40%: sold for $5,976; reserve pays its $1,000 limit; lender bears the rest", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 36_000);
+      const l0 = await f.usdc.balanceOf(f.lender);
+      await v.connect(f.lender).sell(POOL, 0);
+      const s = await v.sale();
+      expect(s.soldFor).to.be.closeTo(USDC(5_976), USDC(0.05));
+      expect(s.reserveDrawn).to.equal(USDC(1_000));
+      expect((await f.usdc.balanceOf(f.lender)) - l0).to.be.closeTo(USDC(6_976), USDC(0.05));
+      expect(OWED_WEEK1 - ((await f.usdc.balanceOf(f.lender)) - l0)).to.be.closeTo(USDC(1_544.96), USDC(0.05));
+    });
+
+    it("12. the reserve runs short in a crash: draws are paid in order until it is empty", async function () {
+      const f = await loadFixture(deploy);
+      // Empty the reserve down to $1,500 with a withdrawal, then two plans lose together.
+      await f.reserve.queueAdminWithdraw(f.usdc, f.deployer.address, USDC(48_500));
+      await f.reserve.adminWithdraw(f.usdc, f.deployer.address, USDC(48_500));
+      const a = await f.start();
+      const b = await f.start();
+      await f.setPrice(36_000);
+      await time.increaseTo((await b.startedAt()) + DAY9 + 1n);
+      await a.connect(f.lender).sell(POOL, 0);
+      await b.connect(f.lender).sell(POOL, 0);
+      expect((await a.sale()).reserveDrawn).to.equal(USDC(1_000));
+      expect((await b.sale()).reserveDrawn).to.equal(USDC(500));
+      expect(await f.reserve.reserveOf(f.usdc)).to.equal(0n);
+    });
+
+    it("13. nobody acts: a keeper sells through the approved pool; the bounty comes out of the buyer's surplus", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await f.setPrice(63_000);
+      const graceEnd = (await v.startedAt()) + DAY9;
+      await time.setNextBlockTimestamp(graceEnd + 5n * 3600n);         // 5 hours after grace
+      const k0 = await f.usdc.balanceOf(f.other);
+      await v.connect(f.other).sell(POOL, 0);
+      const s = await v.sale();
+      expect(s.bounty).to.equal(USDC(25));                                  // 5 x 0.05% of $10,000
+      expect((await f.usdc.balanceOf(f.other)) - k0).to.equal(USDC(25));
+      expect(s.buyerReceived).to.equal(s.soldFor - OWED_WEEK1 - USDC(25));
+    });
+
+    it("13. the bounty stops growing at its 1% cap", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      await time.increase(3n * DAY);
+      expect(await v.bountyNow()).to.equal(USDC(100));
+      await v.connect(f.other).sell(POOL, 0);
+      expect((await v.sale()).bounty).to.equal(USDC(100));
+    });
+
+    it("13. in a loss there is nothing after the lender, so a keeper earns nothing", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 45_000);
+      await time.increase(3n * DAY);
+      await v.connect(f.other).sell(POOL, 0);
+      expect((await v.sale()).bounty).to.equal(0n);
+      expect((await v.sale()).reserveDrawn).to.equal(USDC(1_000));
+    });
+
+    it("the buyer or lender selling pays no bounty", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      await time.increase(3n * DAY);
+      await v.connect(f.buyer).sell(POOL, 0);
+      expect((await v.sale()).bounty).to.equal(0n);
+    });
+  });
+
+  describe("Routes after a default", function () {
+    async function withAggregator() {
+      const f = await deploy();
+      const agg = await (await ethers.getContractFactory("MockAggregator")).deploy();
+      await f.usdc.mint(agg, USDC(1_000_000));
+      const route = async (rateNum, rateDen) => {
+        await agg.setRate(rateNum, rateDen);
+        const data = agg.interface.encodeFunctionData("swap", [await f.cbbtc.getAddress(), await f.usdc.getAddress(), 166_500n]);
+        return { target: await agg.getAddress(), data };
+      };
+      return { ...f, agg, route };
+    }
+
+    it("a keeper may not choose a route", async function () {
+      const f = await loadFixture(withAggregator);
+      const v = await defaultedWeek1(f, 63_000);
+      const r = await f.route(63_000n * 9_980n, 10_000n);
+      await expect(v.connect(f.other).sell(r, 0)).to.be.revertedWith("Only the buyer or lender may choose a route");
+    });
+
+    it("the buyer may choose a route that pays more than the approved pool, and keeps the difference", async function () {
+      const f = await loadFixture(withAggregator);
+      const v = await defaultedWeek1(f, 63_000);
+      const r = await f.route(63_000n * 9_990n, 10_000n);              // 0.1% cost against the pool's 0.3%
+      await v.connect(f.buyer).sell(r, 0);
+      const s = await v.sale();
+      expect(s.via).to.equal(await f.agg.getAddress());
+      expect(s.soldFor).to.equal((166_500n * 63_000n * 9_990n) / 10_000n);
+    });
+
+    it("the lender may not sell the buyer's asset through a route that pays less than the approved pool", async function () {
+      const f = await loadFixture(withAggregator);
+      const v = await defaultedWeek1(f, 63_000);
+      const r = await f.route(63_000n * 9_950n, 10_000n);              // within the 2% floor, below the pool
+      await expect(v.connect(f.lender).sell(r, 0)).to.be.revertedWith("Sale below the minimum price");
+    });
+
+    it("an aggregator that calls back into the vault mid-sale is refused", async function () {
+      const f = await loadFixture(withAggregator);
+      const v = await defaultedWeek1(f, 63_000);
+      const r = await f.route(63_000n * 9_990n, 10_000n);
+      await f.agg.setVault(v);
+      await f.agg.setMode(3);
+      await expect(v.connect(f.buyer).sell(r, 0)).to.be.reverted;
+    });
+
+    it("only the vault can run its own sale simulation", async function () {
+      const f = await loadFixture(withAggregator);
+      const v = await defaultedWeek1(f, 63_000);
+      await expect(v.connect(f.other).simulateSale(1n, POOL)).to.be.revertedWith("Only the vault itself");
+    });
+  });
+
+  describe("After a sale: protocol fee and refused payments", function () {
+    it("a protocol fee takes its share of the interest only", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start({ plan: { ...PLAN, protocolFeeBps: 1000n }, treasuryAddr: f.treasury.address });
+      await f.setPrice(63_000);
+      await time.increaseTo((await v.startedAt()) + DAY9 + 1n);
+      const l0 = await f.usdc.balanceOf(f.lender);
+      await v.connect(f.lender).sell(POOL, 0);
+      expect(await f.usdc.balanceOf(f.treasury)).to.equal(INTEREST_9_DAYS / 10n);
+      expect((await f.usdc.balanceOf(f.lender)) - l0).to.equal(OWED_WEEK1 - INTEREST_9_DAYS / 10n);
+    });
+
+    it("a blocked buyer (scenario 5): the lender is paid, and the surplus is held for the buyer alone", async function () {
+      const f = await loadFixture(blockableUsdc);
+      const a = await f.start();
+      await f.setPrice(63_000);
+      await time.increaseTo((await a.startedAt()) + DAY9 + 1n);
+      await f.usdc.setBlacklisted(f.buyer, true);
+      const l0 = await f.usdc.balanceOf(f.lender);
+      await a.connect(f.lender).sell(POOL, 0);
+      expect((await f.usdc.balanceOf(f.lender)) - l0).to.equal(OWED_WEEK1);
+      expect(await a.owed(f.usdc, f.buyer)).to.equal((await a.sale()).buyerReceived);
+      await expect(a.connect(f.lender).claim(f.usdc)).to.be.revertedWith("Nothing owed");
+      await expect(a.connect(f.buyer).claim(f.usdc)).to.be.revertedWith("Token transfer failed");
+      await f.usdc.setBlacklisted(f.buyer, false);
+      await a.connect(f.buyer).claim(f.usdc);
+      expect(await a.owed(f.usdc, f.buyer)).to.equal(0n);
+    });
+
+    it("a blocked lender in a loss: the sale and the reserve draw are held for the lender", async function () {
+      const f = await loadFixture(blockableUsdc);
+      const v = await f.start();
+      await f.setPrice(45_000);
+      await time.increaseTo((await v.startedAt()) + DAY9 + 1n);
+      await f.usdc.setBlacklisted(f.lender, true);
+      await v.connect(f.other).sell(POOL, 0);
+      const s = await v.sale();
+      expect(await v.owed(f.usdc, f.lender)).to.equal(s.soldFor + USDC(1_000));
+      await f.usdc.setBlacklisted(f.lender, false);
+      await v.connect(f.lender).claim(f.usdc);
+      expect(await v.owed(f.usdc, f.lender)).to.equal(0n);
     });
   });
 });
