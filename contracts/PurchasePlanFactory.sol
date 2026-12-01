@@ -12,6 +12,9 @@ import "./libraries/SafeTransfer.sol";
 
 /**
  * @title PurchasePlanFactory  (NOT AUDITED — Purchase Plan build step 5)
+ *
+ *         Every timelocked change is approved by the hash of the exact call
+ *         (keccak256 of the calldata), as on every other Covenza contract.
  * @notice Lender offers, and starting a plan against one.
  *
  *         Design: "Covenza Purchase Plan Design Sheet v1" and the decisions of
@@ -329,7 +332,7 @@ contract PurchasePlanFactory is OperatorControlled, Timelocked {
     function setMaxAprBps(uint256 newBps) external onlyOperator {
         require(newBps > 0 && newBps <= MAX_APR_CEILING_BPS, "Maximum rate must be 0.01% to 50%");
         bool raising = newBps > maxAprBps;
-        if (raising) { _consumeIfDelayed(keccak256(abi.encode("setMaxAprBps", newBps))); }
+        if (raising) { _consumeIfDelayed(keccak256(msg.data)); }
         emit MaxAprSet(maxAprBps, newBps, raising);
         maxAprBps = newBps;
     }
@@ -340,7 +343,7 @@ contract PurchasePlanFactory is OperatorControlled, Timelocked {
         bool tightening =
             (buyerClaims & requiredBuyerClaims) == requiredBuyerClaims &&
             (lenderClaims & requiredLenderClaims) == requiredLenderClaims;
-        if (!tightening) { _consumeIfDelayed(keccak256(abi.encode("setRequiredClaims", buyerClaims, lenderClaims))); }
+        if (!tightening) { _consumeIfDelayed(keccak256(msg.data)); }
         requiredBuyerClaims  = buyerClaims;
         requiredLenderClaims = lenderClaims;
         emit RequiredClaimsSet(buyerClaims, lenderClaims, !tightening);
@@ -349,7 +352,7 @@ contract PurchasePlanFactory is OperatorControlled, Timelocked {
     /// @notice A new treasury, for new plans only. Always waits.
     function setTreasury(address newTreasury) external onlyOperator {
         require(newTreasury != address(0), "Invalid treasury");
-        _consumeIfDelayed(keccak256(abi.encode("setTreasury", newTreasury)));
+        _consumeIfDelayed(keccak256(msg.data));
         emit TreasurySet(treasury, newTreasury);
         treasury = newTreasury;
     }

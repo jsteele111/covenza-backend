@@ -175,14 +175,16 @@ contract PlanAssetSettings is OperatorControlled, Timelocked {
     function queueAction(bytes32 _id) external onlyOperator { _queue(_id); }
     function cancelAction(bytes32 _id) external onlyOperator { _cancel(_id); }
 
-    /// @notice The queue id that approves exactly these terms for this asset.
-    function assetTermsId(address asset, AssetTerms calldata t) public pure returns (bytes32) {
-        return keccak256(abi.encode("setAssetTerms", asset, t));
+    /// @notice The queue id that approves exactly these terms for this asset:
+    ///         the hash of the exact call, as on every other Covenza contract,
+    ///         so the scripts and the watcher can announce and decode it.
+    function assetTermsId(address asset, AssetTerms calldata t) public view returns (bytes32) {
+        return keccak256(abi.encodeCall(this.setAssetTerms, (asset, t)));
     }
 
     /// @notice The queue id that approves exactly these plan-wide terms.
-    function planTermsId(PlanTerms calldata t) public pure returns (bytes32) {
-        return keccak256(abi.encode("setPlanTerms", t));
+    function planTermsId(PlanTerms calldata t) public view returns (bytes32) {
+        return keccak256(abi.encodeCall(this.setPlanTerms, (t)));
     }
 
     // ------------------------------------------------------------------
@@ -209,7 +211,7 @@ contract PlanAssetSettings is OperatorControlled, Timelocked {
             t.openPlanCap      <= old.openPlanCap;
 
         if (!tightening) {
-            _consumeIfDelayed(assetTermsId(asset, t));
+            _consumeIfDelayed(keccak256(msg.data));
         }
 
         _terms[asset] = t;
@@ -246,7 +248,7 @@ contract PlanAssetSettings is OperatorControlled, Timelocked {
             t.protocolFeeBps       <= old.protocolFeeBps;
 
         if (!tightening) {
-            _consumeIfDelayed(planTermsId(t));
+            _consumeIfDelayed(keccak256(msg.data));
         }
         _plan = t;
         emit PlanTermsSet(t, !tightening);

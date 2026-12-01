@@ -363,7 +363,7 @@ describe("PurchasePlanFactory (Purchase Plan step 5)", function () {
       await expect(f.factory.connect(f.buyer).startPlan(id, USDC(10_000), POOL, 1n))
         .to.be.revertedWith("Offer's rate is above the maximum");
       await expect(f.factory.setMaxAprBps(2000n)).to.be.revertedWith("Action was not queued");
-      await f.factory.queueAction(ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(["string", "uint256"], ["setMaxAprBps", 2000n])));
+      await f.factory.queueAction(ethers.keccak256(f.factory.interface.encodeFunctionData("setMaxAprBps", [2000n])));
       await time.increase(2n * DAY);
       await f.factory.setMaxAprBps(2000n);
       expect(await f.factory.maxAprBps()).to.equal(2000n);
