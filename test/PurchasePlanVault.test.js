@@ -3,8 +3,8 @@ const { ethers } = require("hardhat");
 const { loadFixture, time } = require("@nomicfoundation/hardhat-toolbox/network-helpers");
 
 /**
- * Purchase Plan build steps 2 and 3: the plan vault's happy path, then
- * default, sale, the payment order and the reserve draw.
+ * Purchase Plan build steps 2 to 4: the plan vault's happy path; default,
+ * sale, the payment order and the reserve draw; then the hard cases.
  *
  * Uses the product note's bitcoin example: a $10,000 purchase at $60,000,
  * $1,500 down (15%), an $8,500 loan at 10% a year, three weekly instalments.
@@ -20,8 +20,14 @@ const { loadFixture, time } = require("@nomicfoundation/hardhat-toolbox/network-
  * pool; order lender, bounty, protocol fee, buyer; the reserve covers lost
  * principal only, up to 10% of the purchase price; the buyer gets any
  * surplus and never owes more. Sales cost 0.3%, as in the note.
+ *
+ * Step 4 (1 December 2026): the buyer may catch up until the sale; the lender
+ * alone may take payment in the asset 7 days after grace; a revoked (not
+ * expired) identity lets the lender sell where the partner's policy says so,
+ * holding the surplus under the holding policy; delisting changes nothing for
+ * an open plan.
  */
-describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
+describe("PurchasePlanVault (Purchase Plan steps 2 to 4)", function () {
   const DAY = 24n * 60n * 60n;
   const WEEK = 7n * DAY;
   const USDC = (n) => BigInt(Math.round(n * 100)) * 10_000n;  // dollars, to the cent
@@ -31,7 +37,8 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
     bountyRatePerHourBps: 5n, bountyCapBps: 100n, protocolFeeBps: 0n };
   const BTC_TERMS = { listed: true, downPaymentBps: 1500n, protectionFeeBps: 50n, reserveLimitBps: 1000n,
     maxPlanValue: USDC(50_000), openPlanCap: USDC(2_000_000) };
-  const snap = (plan = PLAN) => ({ asset: BTC_TERMS, plan, instalmentCount: 3, instalmentInterval: WEEK, revokedPolicy: 1 });
+  const snap = (plan = PLAN, revokedPolicy = 1) => ({ asset: BTC_TERMS, plan, instalmentCount: 3, instalmentInterval: WEEK, revokedPolicy });
+  const CLAIMS = 7n; // KYC passed, sanctions clear, jurisdiction eligible
 
   // Interest the vault charges for one week on a balance, exactly as it computes it.
   const weekInterest = (bal) => (bal * 1000n * WEEK) / (10000n * 365n * DAY);
@@ -45,6 +52,8 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
     const prices = await (await ethers.getContractFactory("MockPriceRouter")).deploy();
     const exec = await (await ethers.getContractFactory("MockSwapExecutor")).deploy();
     const starter = await (await ethers.getContractFactory("MockPlanStarter")).deploy();
+    const identity = await (await ethers.getContractFactory("MockPlanIdentity")).deploy();
+    await identity.admit(buyer, CLAIMS);
 
     // The Purchase Plan's own reserve: wired to the factory (here the starter),
     // a draw cap above every asset's limit (the vault applies the asset's own),
@@ -61,7 +70,7 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
     await cbbtc.mint(exec, 1_000n * 1_000_000n);
     await registry.setPool(cbbtc, usdc, 500);
 
-    const template = await (await ethers.getContractFactory("PurchasePlanVault")).deploy(prices, exec, registry, reserve);
+    const template = await (await ethers.getContractFactory("PurchasePlanVault")).deploy(prices, exec, registry, reserve, identity);
 
     await usdc.mint(deployer, USDC(1_000_000));
     await usdc.mint(exec, USDC(1_000_000));           // the pool's cash side, for sales
@@ -71,10 +80,10 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
     await usdc.connect(deployer).approve(starter, ethers.MaxUint256);
 
     async function start({ plan = PLAN, minOut = 1n, route = { target: ethers.ZeroAddress, data: "0x" },
-                           down = USDC(1_500), price = USDC(10_000), treasuryAddr = ethers.ZeroAddress } = {}) {
+                           down = USDC(1_500), price = USDC(10_000), treasuryAddr = ethers.ZeroAddress, policy = 1 } = {}) {
       const parties = { buyer: buyer.address, lender: lender.address, asset: await cbbtc.getAddress(),
-        treasury: treasuryAddr, purchasePrice: price, downPayment: down, aprBps: 1000n };
-      const tx = await starter.start(template, parties, snap(plan), usdc, route, minOut);
+        treasury: treasuryAddr, purchasePrice: price, downPayment: down, aprBps: 1000n, buyerClaims: CLAIMS };
+      const tx = await starter.start(template, parties, snap(plan, policy), usdc, route, minOut);
       const rc = await tx.wait();
       const ev = rc.logs.map((l) => { try { return starter.interface.parseLog(l); } catch { return null; } })
         .find((e) => e && e.name === "Started");
@@ -87,7 +96,7 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
       await prices.setRate(cbbtc, usdc, BigInt(dollars) * 1_000_000n, 1_000_000n);
       await exec.setFallback(usdc, cbbtc, 10_000n, BigInt(dollars) * 9_970n);
     }
-    return { deployer, buyer, lender, treasury, other, usdc, cbbtc, registry, prices, exec, reserve,
+    return { deployer, buyer, lender, treasury, other, usdc, cbbtc, registry, prices, exec, reserve, identity,
       template, starter, start, setPrice };
   }
   const deploy = () => deployWith();
@@ -144,7 +153,7 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
       const { start, template, usdc } = await loadFixture(deploy);
       const v = await start();
       const p = { buyer: ethers.Wallet.createRandom().address, lender: ethers.Wallet.createRandom().address,
-        asset: await usdc.getAddress(), treasury: ethers.ZeroAddress, purchasePrice: 1n, downPayment: 0n, aprBps: 1n };
+        asset: await usdc.getAddress(), treasury: ethers.ZeroAddress, purchasePrice: 1n, downPayment: 0n, aprBps: 1n, buyerClaims: 0n };
       const r = { target: ethers.ZeroAddress, data: "0x" };
       await expect(v.initialize(p, snap(), usdc, r, 1n)).to.be.revertedWith("Already initialised");
       await expect(template.initialize(p, snap(), usdc, r, 1n)).to.be.revertedWith("Already initialised");
@@ -157,7 +166,8 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
         .filter((f) => f.type === "function" && !["view", "pure"].includes(f.stateMutability))
         .map((f) => f.name).sort();
       // sell() exists only for a default; simulateSale() can be called only by the vault itself.
-      expect(writes).to.deep.equal(["claim", "initialize", "payInstalment", "payOff", "sell", "simulateSale"]);
+      expect(writes).to.deep.equal(["claim", "claimHeldSurplus", "initialize", "payInstalment", "payOff",
+        "sell", "sellOnRevocation", "simulateSale", "takeInKind"]);
     });
   });
 
@@ -224,12 +234,14 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
       expect(await v.lateFeesPaid()).to.equal(USDC(10));
     });
 
-    it("after the grace period the instalment cannot be paid: the plan is in default", async function () {
-      const { start, buyer } = await loadFixture(deploy);
+    it("after the grace period the plan is in default, but the buyer may still catch up until a sale (step 4)", async function () {
+      const { start, buyer, other, usdc, lender } = await loadFixture(deploy);
       const v = await start();
       await time.increaseTo((await v.dueDate(1)) + 2n * DAY + 1n);
-      await expect(v.connect(buyer).payInstalment()).to.be.revertedWith("Past the grace period");
-      await expect(v.connect(buyer).payOff()).to.be.revertedWith("Past the grace period");
+      const l0 = await usdc.balanceOf(lender);
+      await v.connect(buyer).payInstalment();
+      expect((await usdc.balanceOf(lender)) - l0).to.equal(2_833_333_333n + weekInterest(USDC(8_500)) + USDC(10));
+      await expect(v.connect(other).sell({ target: ethers.ZeroAddress, data: "0x" }, 0)).to.be.revertedWith("Not in default");
     });
   });
 
@@ -640,6 +652,210 @@ describe("PurchasePlanVault (Purchase Plan steps 2 and 3)", function () {
       await f.usdc.setBlacklisted(f.lender, false);
       await v.connect(f.lender).claim(f.usdc);
       expect(await v.owed(f.usdc, f.lender)).to.equal(0n);
+    });
+  });
+  // ==================================================================
+  // Step 4: the hard cases
+  // ==================================================================
+
+  describe("Catch-up until the sale (scenario 11)", function () {
+    it("pays off after the grace period, and the asset is delivered", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await time.increaseTo((await v.startedAt()) + DAY9 + 3n * DAY);
+      await v.connect(f.buyer).payOff();
+      expect(await v.state()).to.equal(2);
+      expect(await f.cbbtc.balanceOf(f.buyer)).to.equal(166_500n);
+    });
+
+    it("while the price cannot be read nobody can sell, so the buyer can always catch up", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await time.increaseTo((await v.startedAt()) + DAY9 + 1n);
+      await f.prices.setUnreadable(f.cbbtc, true);
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.be.revertedWith("Price unavailable");
+      await expect(v.connect(f.other).sell(POOL, 0)).to.be.revertedWith("Price unavailable");
+      await time.increase(2n * DAY);
+      await v.connect(f.buyer).payInstalment();
+      expect(await v.instalmentsPaid()).to.equal(1);
+    });
+
+    it("once the asset is sold, the default is final", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      await v.connect(f.lender).sell(POOL, 0);
+      await expect(v.connect(f.buyer).payInstalment()).to.be.revertedWith("Plan is not active");
+      await expect(v.connect(f.buyer).payOff()).to.be.revertedWith("Plan is not active");
+    });
+  });
+
+  describe("Payment in the asset when a sale cannot complete (scenario 10)", function () {
+    async function stuck(f, price) {
+      const v = await defaultedWeek1(f, price);
+      await f.exec.setFallback(f.usdc, f.cbbtc, 10_000n, BigInt(price) * 9_000n);   // the pool now pays 10% under: no sale
+      await expect(v.connect(f.lender).sell(POOL, 0)).to.be.revertedWith("Sale below the minimum price");
+      return v;
+    }
+
+    it("opens 7 days after the grace period, to the lender only", async function () {
+      const f = await loadFixture(deploy);
+      const v = await stuck(f, 60_000);
+      const opens = (await v.startedAt()) + DAY9 + 7n * DAY;
+      expect(await v.inKindOpensAt()).to.equal(opens);
+      await time.increaseTo(opens - 2n);
+      await expect(v.connect(f.lender).takeInKind()).to.be.revertedWith("Payment in the asset is not open yet");
+      await time.increaseTo(opens);
+      await expect(v.connect(f.other).takeInKind()).to.be.revertedWith("Only the lender");
+      await expect(v.connect(f.buyer).takeInKind()).to.be.revertedWith("Only the lender");
+      await expect(v.connect(f.lender).takeInKind()).to.emit(v, "PaidInKind");
+      expect(await v.state()).to.equal(4); // PaidInKind
+    });
+
+    it("the lender takes what it is owed at the reference price, rounded up; the buyer gets the rest; no reserve draw", async function () {
+      const f = await loadFixture(deploy);
+      const v = await stuck(f, 60_000);
+      await time.increaseTo(await v.inKindOpensAt());
+      const r0 = await f.reserve.reserveOf(f.usdc);
+      await v.connect(f.lender).takeInKind();
+      const toLender = await f.cbbtc.balanceOf(f.lender);
+      const toBuyer = await f.cbbtc.balanceOf(f.buyer);
+      expect(toLender + toBuyer).to.equal(166_500n);
+      // $60,000 a cbBTC (6 decimals here): the lender's share is worth at least what it is owed, by less than a unit.
+      expect(toLender * 60_000n).to.be.gte(OWED_WEEK1);
+      expect((toLender - 1n) * 60_000n).to.be.lt(OWED_WEEK1);
+      expect(toBuyer).to.be.gt(0n);
+      expect(await f.reserve.reserveOf(f.usdc)).to.equal(r0);
+    });
+
+    it("worth less than is owed: all of it goes to the lender, still no reserve draw", async function () {
+      const f = await loadFixture(deploy);
+      const v = await stuck(f, 45_000);
+      await time.increaseTo(await v.inKindOpensAt());
+      const r0 = await f.reserve.reserveOf(f.usdc);
+      await v.connect(f.lender).takeInKind();
+      expect(await f.cbbtc.balanceOf(f.lender)).to.equal(166_500n);
+      expect(await f.cbbtc.balanceOf(f.buyer)).to.equal(0n);
+      expect(await f.reserve.reserveOf(f.usdc)).to.equal(r0);
+    });
+
+    it("no readable price: all of it goes to the lender while anything is owed", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 60_000);
+      await f.prices.setUnreadable(f.cbbtc, true);
+      await time.increaseTo(await v.inKindOpensAt());
+      await v.connect(f.lender).takeInKind();
+      expect(await f.cbbtc.balanceOf(f.lender)).to.equal(166_500n);
+    });
+
+    it("a cash sale stays possible in the meantime, and whichever happens first closes the plan", async function () {
+      const f = await loadFixture(deploy);
+      const v = await stuck(f, 60_000);
+      await time.increaseTo(await v.inKindOpensAt());
+      await f.exec.setFallback(f.usdc, f.cbbtc, 10_000n, 60_000n * 9_970n);         // the pool recovers
+      await v.connect(f.other).sell(POOL, 0);
+      await expect(v.connect(f.lender).takeInKind()).to.be.revertedWith("Plan is not active");
+    });
+
+    it("an issuer-blocked buyer: the buyer's share of the asset is held for them", async function () {
+      const f = await loadFixture(deploy);
+      const v = await stuck(f, 60_000);
+      await time.increaseTo(await v.inKindOpensAt());
+      await f.cbbtc.setBlacklisted(f.buyer, true);
+      await v.connect(f.lender).takeInKind();
+      expect(await v.owed(f.cbbtc, f.buyer)).to.equal(166_500n - (await f.cbbtc.balanceOf(f.lender)));
+    });
+  });
+
+  describe("Revoked identity (scenario 14), by the partner's policy", function () {
+    it("policy 'run to the end': nothing happens", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start({ policy: 0 });
+      await f.identity.revoke(f.buyer);
+      await expect(v.connect(f.lender).sellOnRevocation(POOL, 0)).to.be.revertedWith("Policy is to run to the end");
+    });
+
+    it("an expired attestation is not a revocation: an on-time plan cannot be sold", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await f.identity.expire(f.buyer);
+      expect(await v.isRevoked()).to.equal(false);
+      await expect(v.connect(f.lender).sellOnRevocation(POOL, 0)).to.be.revertedWith("Buyer's identity is not revoked");
+    });
+
+    it("policy 'default and pay surplus': only the lender may sell; no bounty; interest to the day; surplus to the buyer", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start();
+      await f.setPrice(63_000);
+      await f.identity.revoke(f.buyer);
+      await expect(v.connect(f.other).sellOnRevocation(POOL, 0)).to.be.revertedWith("Only the lender");
+      await time.setNextBlockTimestamp((await v.startedAt()) + 3n * DAY);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      await expect(v.connect(f.lender).sellOnRevocation(POOL, 0)).to.emit(v, "SoldOnRevocation");
+      const s = await v.sale();
+      const owed = USDC(8_500) + (USDC(8_500) * 1000n * 3n * DAY) / (10000n * 365n * DAY);
+      expect(s.owedToLender).to.equal(owed);
+      expect(s.bounty).to.equal(0n);
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.equal(s.soldFor - owed);
+      expect(await v.state()).to.equal(3);
+    });
+
+    it("interest stops at the end of an overdue grace period, as on a default", async function () {
+      const f = await loadFixture(deploy);
+      const v = await defaultedWeek1(f, 63_000);
+      await f.identity.revoke(f.buyer);
+      await time.increase(3n * DAY);
+      await v.connect(f.lender).sellOnRevocation(POOL, 0);
+      expect((await v.sale()).owedToLender).to.equal(OWED_WEEK1);
+    });
+
+    it("policy 'default and hold surplus': held until the buyer passes the identity check again", async function () {
+      const f = await loadFixture(deploy);
+      const v = await f.start({ policy: 2 });
+      await f.setPrice(63_000);
+      await f.identity.revoke(f.buyer);
+      const b0 = await f.usdc.balanceOf(f.buyer);
+      await expect(v.connect(f.lender).sellOnRevocation(POOL, 0)).to.emit(v, "SurplusHeldForIdentity");
+      const held = await v.heldForIdentity();
+      expect(held).to.equal((await v.sale()).buyerReceived);
+      expect(await f.usdc.balanceOf(f.buyer)).to.equal(b0);
+      expect(await f.usdc.balanceOf(v)).to.equal(held);
+
+      await expect(v.connect(f.buyer).claimHeldSurplus()).to.be.revertedWith("Buyer must pass the identity check again");
+      await expect(v.connect(f.lender).claimHeldSurplus()).to.be.revertedWith("Only the buyer");
+      await f.identity.admit(f.buyer, CLAIMS);
+      await expect(v.connect(f.buyer).claimHeldSurplus()).to.emit(v, "HeldSurplusReleased");
+      expect((await f.usdc.balanceOf(f.buyer)) - b0).to.equal(held);
+      await expect(v.connect(f.buyer).claimHeldSurplus()).to.be.revertedWith("Nothing held");
+    });
+  });
+
+  describe("Delisting mid-plan (scenario 16)", function () {
+    it("stops new plans, but an open plan keeps its terms and runs to the end", async function () {
+      const f = await loadFixture(deploy);
+      const settings = await (await ethers.getContractFactory("PlanAssetSettings")).deploy(
+        f.deployer.address, 0, f.usdc, 3, WEEK, 1, f.registry, f.prices, PLAN);
+      await settings.setAssetTerms(f.cbbtc, BTC_TERMS);
+      const v = await f.start();
+      await settings.delist(f.cbbtc);
+      await expect(settings.termsFor(f.cbbtc)).to.be.revertedWith("Asset is not listed");
+
+      expect((await v.terms()).asset.listed).to.equal(true);
+      await time.increaseTo(await v.dueDate(1));
+      await v.connect(f.buyer).payInstalment();
+      await time.increaseTo(await v.dueDate(2));
+      await v.connect(f.buyer).payOff();
+      expect(await f.cbbtc.balanceOf(f.buyer)).to.equal(166_500n);
+    });
+
+    it("an open plan in a delisted asset can still be sold after a default", async function () {
+      const f = await loadFixture(deploy);
+      const settings = await (await ethers.getContractFactory("PlanAssetSettings")).deploy(
+        f.deployer.address, 0, f.usdc, 3, WEEK, 1, f.registry, f.prices, PLAN);
+      await settings.setAssetTerms(f.cbbtc, BTC_TERMS);
+      const v = await defaultedWeek1(f, 63_000);
+      await settings.delist(f.cbbtc);
+      await v.connect(f.lender).sell(POOL, 0);
+      expect((await v.sale()).owedToLender).to.equal(OWED_WEEK1);
     });
   });
 });

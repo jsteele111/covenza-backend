@@ -8,6 +8,15 @@ import "./interfaces/IPriceRouter.sol";
 import "./interfaces/ISwapExecutor.sol";
 import "./libraries/SafeTransfer.sol";
 
+/// @dev What the vault reads from the identity registry. isEligible is the
+///      adapter interface; isVerified is KYCRegistry's "admitted and not
+///      revoked" flag, which ignores expiry, so a lapsed attestation is not
+///      treated as a revocation.
+interface IPlanIdentity {
+    function isEligible(address wallet, uint256 requiredClaims) external view returns (bool);
+    function isVerified(address wallet) external view returns (bool);
+}
+
 /// @dev What the vault reads from the shared AssetRegistry: the entry limit
 ///      for the day-0 purchase, and the sale tolerance after a default.
 interface IEntryLimit {
@@ -16,7 +25,7 @@ interface IEntryLimit {
 }
 
 /**
- * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build steps 2 and 3)
+ * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build steps 2 to 4)
  * @notice One buyer's Purchase Plan: buys the asset on day 0 with the down
  *         payment and the loan together, holds it while the buyer pays weekly
  *         instalments, and delivers it when the plan is paid off.
@@ -52,8 +61,28 @@ interface IEntryLimit {
  *              the asset's reserve limit (10% of the purchase price).
  *           5. Any surplus goes to the buyer (held for them if a token refuses
  *              it). The buyer never owes more: no recourse.
- *         Paused due dates, payment in the asset and revoked identity are
- *         step 4.
+ *
+ *         STEP 4 (decisions of 1 December 2026): the hard cases.
+ *           1. CATCH-UP. After the grace period the buyer may still pay the
+ *              overdue instalment (with the late fee), or pay off, until the
+ *              asset is actually sold. A default is final only at the sale.
+ *              While the price cannot be read (a stale feed, or the recovery
+ *              period after a chain outage) nobody can sell, so the buyer is
+ *              never put in default while the plan cannot be checked
+ *              (scenario 11).
+ *           2. PAYMENT IN THE ASSET. If no sale has happened by the plan's
+ *              in-kind wait (7 days) after the grace period, the LENDER alone
+ *              may take the asset it is owed instead of cash, valued at the
+ *              reference price and rounded up in its favour; the buyer gets
+ *              the rest. With no readable price, all of it goes to the lender
+ *              while anything is owed. No reserve draw (scenario 10).
+ *           3. REVOKED IDENTITY, by the partner's policy fixed at deployment:
+ *              run to the end; or the lender alone may sell once the buyer's
+ *              identity is REVOKED (not merely expired), with no bounty and
+ *              interest to the day of sale; and under the holding policy the
+ *              buyer's surplus is held until the buyer passes the identity
+ *              check again. Nobody holds a power to release it (scenario 14).
+ *           4. DELISTING leaves an open plan's terms untouched (scenario 16).
  *
  *         THE BUYER CANNOT TRADE THE ASSET. There is no swap function during
  *         the plan. The asset leaves the vault only by delivery to the buyer,
@@ -74,6 +103,8 @@ contract PurchasePlanVault {
     IEntryLimit   public immutable REGISTRY;
     /// @notice The Purchase Plan's own protection reserve.
     InsurancePool public immutable RESERVE;
+    /// @notice The shared identity registry: eligibility, and revocation.
+    IPlanIdentity public immutable IDENTITY;
 
     uint256 private constant YEAR = 365 days;
     uint256 private constant BPS  = 10000;
@@ -82,7 +113,7 @@ contract PurchasePlanVault {
     // The plan
     // ------------------------------------------------------------------
 
-    enum State { None, Active, PaidOff, Sold }
+    enum State { None, Active, PaidOff, Sold, PaidInKind }
 
     /// @notice Who and what, set by the factory at the start.
     struct Parties {
@@ -93,6 +124,7 @@ contract PurchasePlanVault {
         uint256 purchasePrice;  // down payment + loan, in the loan currency
         uint256 downPayment;
         uint256 aprBps;         // annual interest rate on the balance
+        uint256 buyerClaims;    // identity claims the buyer was admitted with
     }
 
     address public factory;
@@ -109,6 +141,11 @@ contract PurchasePlanVault {
     uint256 public loan;
     uint256 public aprBps;
     uint256 public startedAt;
+    uint256 public buyerClaims;
+
+    /// @notice A buyer's surplus held under the holding policy until the
+    ///         buyer passes the identity check again.
+    uint256 public heldForIdentity;
 
     /// @notice Terms copied from PlanAssetSettings on day 0, never re-read.
     PlanAssetSettings.Snapshot internal _terms;
@@ -161,6 +198,10 @@ contract PurchasePlanVault {
     event Defaulted(uint8 indexed instalment, uint256 graceEnded);
     event SoldAfterDefault(address indexed soldBy, address indexed via, uint256 soldFor, uint256 toLender,
         uint256 reserveDrawn, uint256 bounty, uint256 protocolFee, uint256 toBuyer);
+    event SoldOnRevocation(address indexed buyer);
+    event PaidInKind(uint256 owedToLender, uint256 assetToLender, uint256 assetToBuyer, bool priced);
+    event SurplusHeldForIdentity(uint256 amount);
+    event HeldSurplusReleased(uint256 amount);
 
     /// @dev Carries a simulated sale's output out of a call that always reverts.
     error ExitQuote(uint256 amountOut);
@@ -185,12 +226,14 @@ contract PurchasePlanVault {
 
     /// @dev Locks the template: it gets a non-zero factory, so it can never
     ///      be initialised. Clones start with factory == address(0).
-    constructor(address _priceRouter, address _swapExecutor, address _registry, address _reserve) {
+    constructor(address _priceRouter, address _swapExecutor, address _registry, address _reserve, address _identity) {
         require(_priceRouter != address(0) && _priceRouter.code.length > 0,   "Invalid price router");
         require(_swapExecutor != address(0) && _swapExecutor.code.length > 0, "Invalid swap executor");
         require(_registry != address(0) && _registry.code.length > 0,         "Invalid registry");
         require(_reserve != address(0) && _reserve.code.length > 0,           "Invalid reserve");
         RESERVE       = InsurancePool(_reserve);
+        require(_identity != address(0) && _identity.code.length > 0,         "Invalid identity registry");
+        IDENTITY      = IPlanIdentity(_identity);
         PRICE_ROUTER  = IPriceRouter(_priceRouter);
         SWAP_EXECUTOR = ISwapExecutor(_swapExecutor);
         REGISTRY      = IEntryLimit(_registry);
@@ -249,6 +292,7 @@ contract PurchasePlanVault {
         loan          = p.purchasePrice - p.downPayment;
         balance       = loan;
         aprBps        = p.aprBps;
+        buyerClaims   = p.buyerClaims;
         _terms        = t;
         startedAt     = block.timestamp;
         state         = State.Active;
@@ -264,8 +308,9 @@ contract PurchasePlanVault {
     /**
      * @notice Pays the next instalment. The buyer approves exactly the amount
      *         nextInstalment() shows. Paying before the due date costs the
-     *         same; paying within the grace period adds the late fee; after
-     *         the grace period it is refused: the plan is in default.
+     *         same; paying after the due date adds the late fee. After the
+     *         grace period the plan is in default, but the buyer may still
+     *         catch up this way until the asset is sold.
      */
     function payInstalment() external onlyBuyer nonReentrant {
         require(state == State.Active, "Plan is not active");
@@ -283,7 +328,8 @@ contract PurchasePlanVault {
     /**
      * @notice Pays off the whole plan now: the balance, plus interest from
      *         the end of the last period paid to today, plus the late fee if
-     *         an instalment is overdue. Then the asset is delivered.
+     *         an instalment is overdue. Then the asset is delivered. Open
+     *         until the asset is sold, even after the grace period.
      */
     function payOff() external onlyBuyer nonReentrant {
         require(state == State.Active, "Plan is not active");
@@ -325,7 +371,73 @@ contract PurchasePlanVault {
 
         // Interest runs to the end of the grace period, never beyond.
         uint256 owedTotal = balance + _interest(balance, graceEnd - dueDate(instalmentsPaid));
-        _settle(soldFor, owedTotal, party ? 0 : _bounty(graceEnd), route.target);
+        _settle(soldFor, owedTotal, party ? 0 : _bounty(graceEnd), route.target, false);
+    }
+
+    /**
+     * @notice Sells the asset because the buyer's identity has been revoked,
+     *         where the partner's policy says so. The lender alone may call
+     *         it; no bounty; interest runs to today (or to the end of an
+     *         overdue grace period, if earlier). Under the holding policy the
+     *         buyer's surplus is held until the buyer passes the check again.
+     */
+    function sellOnRevocation(Route calldata route, uint256 minOut) external nonReentrant {
+        require(state == State.Active, "Plan is not active");
+        require(_terms.revokedPolicy != PlanAssetSettings.RevokedPolicy.RunToEnd, "Policy is to run to the end");
+        require(msg.sender == lender, "Only the lender");
+        require(isRevoked(), "Buyer's identity is not revoked");
+
+        emit SoldOnRevocation(buyer);
+        uint256 soldFor = _sellAsset(route, minOut);
+
+        uint256 paidThrough = dueDate(instalmentsPaid);
+        uint256 until = block.timestamp;
+        uint256 graceEnd = dueDate(instalmentsPaid + 1) + _terms.plan.gracePeriod;
+        if (until > graceEnd) { until = graceEnd; }
+        uint256 owedTotal = balance + (until > paidThrough ? _interest(balance, until - paidThrough) : 0);
+        _settle(soldFor, owedTotal, 0, route.target,
+            _terms.revokedPolicy == PlanAssetSettings.RevokedPolicy.DefaultHoldSurplus);
+    }
+
+    /// @notice Releases a surplus held under the holding policy, to the buyer,
+    ///         once the buyer passes the identity check again.
+    function claimHeldSurplus() external onlyBuyer nonReentrant {
+        uint256 amount = heldForIdentity;
+        require(amount > 0, "Nothing held");
+        require(IDENTITY.isEligible(buyer, buyerClaims), "Buyer must pass the identity check again");
+        heldForIdentity = 0;
+        SafeTransfer.safeTransfer(loanAsset, buyer, amount);
+        emit HeldSurplusReleased(amount);
+    }
+
+    /**
+     * @notice Pays the lender in the asset when no sale has happened by the
+     *         in-kind wait after the grace period. The lender alone may call
+     *         it. The lender takes what it is owed, valued at the reference
+     *         price and rounded up; the buyer gets the rest. With no readable
+     *         price, all of it goes to the lender. No reserve draw.
+     */
+    function takeInKind() external nonReentrant {
+        require(state == State.Active, "Plan is not active");
+        require(msg.sender == lender, "Only the lender");
+        uint256 graceEnd = dueDate(instalmentsPaid + 1) + _terms.plan.gracePeriod;
+        require(block.timestamp >= graceEnd + _terms.plan.inKindWait, "Payment in the asset is not open yet");
+
+        uint256 owedTotal = balance + _interest(balance, graceEnd - dueDate(instalmentsPaid));
+        uint256 held = assetHeld;
+        uint256 toLender = held;
+        (bool priced, uint256 value) = PRICE_ROUTER.quote(asset, loanAsset, held);
+        if (priced && value > owedTotal) {
+            toLender = (owedTotal * held + value - 1) / value;   // rounded up, in the lender's favour
+        }
+        uint256 toBuyer = held - toLender;
+
+        assetHeld = 0;
+        balance = 0;
+        state = State.PaidInKind;
+        emit PaidInKind(owedTotal, toLender, toBuyer, priced);
+        _pay(asset, lender, toLender);
+        _pay(asset, buyer, toBuyer);
     }
 
     /// @notice Internal use only: sells through `route` and reverts with the
@@ -374,7 +486,7 @@ contract PurchasePlanVault {
      * @return number        Which instalment (1-based).
      * @return principalPart Share of the loan repaid.
      * @return interest      A full period's interest on the balance.
-     * @return lateFee       The late fee, if paid now within the grace period.
+     * @return lateFee       The late fee, if paid now after the due date.
      * @return total         What the buyer pays now.
      * @return due           Its due date.
      */
@@ -384,7 +496,6 @@ contract PurchasePlanVault {
         require(state == State.Active, "Plan is not active");
         number = instalmentsPaid + 1;
         due = dueDate(number);
-        require(block.timestamp <= due + _terms.plan.gracePeriod, "Past the grace period");
 
         principalPart = number == _terms.instalmentCount ? balance : loan / _terms.instalmentCount;
         interest = _interest(balance, _terms.instalmentInterval);
@@ -396,12 +507,24 @@ contract PurchasePlanVault {
     function payOffAmount() public view returns (uint256 principalPart, uint256 interest, uint256 lateFee) {
         require(state == State.Active, "Plan is not active");
         uint256 due = dueDate(instalmentsPaid + 1);
-        require(block.timestamp <= due + _terms.plan.gracePeriod, "Past the grace period");
 
         principalPart = balance;
         uint256 paidThrough = dueDate(instalmentsPaid); // start of the current period
         interest = block.timestamp > paidThrough ? _interest(balance, block.timestamp - paidThrough) : 0;
         lateFee = block.timestamp > due ? _terms.plan.lateFee : 0;
+    }
+
+    /// @notice Whether the buyer's identity has been revoked (not merely
+    ///         expired). Reverts if the registry cannot say, so a revocation
+    ///         sale is never made on a registry that cannot tell the two apart.
+    function isRevoked() public view returns (bool) {
+        return !IDENTITY.isVerified(buyer);
+    }
+
+    /// @notice When the lender may first take payment in the asset, if the
+    ///         next instalment stays unpaid.
+    function inKindOpensAt() external view returns (uint256) {
+        return dueDate(instalmentsPaid + 1) + _terms.plan.gracePeriod + _terms.plan.inKindWait;
     }
 
     /// @notice The terms this plan copied on day 0.
@@ -481,7 +604,7 @@ contract PurchasePlanVault {
     /// @dev Pays out a sale: lender, keeper bounty, protocol fee, buyer.
     ///      Proceeds repay principal first, then interest; the reserve covers
     ///      a principal shortfall up to the asset's limit, never interest.
-    function _settle(uint256 soldFor, uint256 owedTotal, uint256 bountyDue, address via) internal {
+    function _settle(uint256 soldFor, uint256 owedTotal, uint256 bountyDue, address via, bool holdSurplus) internal {
         uint256 principalOwed = balance;
         uint256 fromSale = soldFor < owedTotal ? soldFor : owedTotal;
         uint256 rest = soldFor - fromSale;
@@ -514,7 +637,12 @@ contract PurchasePlanVault {
         _pay(loanAsset, lender, fromSale + drawnPaid - fee);
         _pay(loanAsset, treasury, fee);
         _pay(loanAsset, msg.sender, bounty);
-        _pay(loanAsset, buyer, rest);
+        if (holdSurplus) {
+            heldForIdentity = rest;
+            if (rest > 0) { emit SurplusHeldForIdentity(rest); }
+        } else {
+            _pay(loanAsset, buyer, rest);
+        }
         emit SoldAfterDefault(msg.sender, via, soldFor, fromSale + drawn - fee, drawn, bounty, fee, rest);
     }
 
