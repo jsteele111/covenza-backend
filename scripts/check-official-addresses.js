@@ -49,6 +49,7 @@
 const fs = require("fs");
 const path = require("path");
 const { ETHEREUM_ROUTED, ROBINHOOD_ROUTED } = require("./deploy-routed");
+const { ETHEREUM_PURCHASE_PLAN } = require("./deploy-purchase-plan");
 const { STOCKS } = require("./survey-robinhood-v4");
 
 const ALLOWED_HOSTS = ["docs.chain.link", "reference-data-directory.vercel.app"];
@@ -94,6 +95,13 @@ function expectedChecks() {
     { network: "ethereum", kind: "feed", label: "STETH / ETH feed (deploy-routed.js pairCheckFeed)",
       address: ETHEREUM_ROUTED.pairCheckFeed.feed, name: ETHEREUM_ROUTED.pairCheckFeed.description, maxAge: ETHEREUM_ROUTED.pairCheckFeed.maxAge, heartbeatMustFit: true },
   ];
+  // The Purchase Plan's own price feeds (deploy-purchase-plan.js, decisions of
+  // 1 Dec 2026): Chainlink's standard feeds, each heartbeat inside our limit.
+  const pp = ETHEREUM_PURCHASE_PLAN;
+  for (const t of [pp.loanAsset, ...pp.assets]) {
+    checks.push({ network: "ethereum", kind: "feed", label: `Purchase Plan: ${t.feed.description} feed for ${t.symbol} (deploy-purchase-plan.js)`,
+      address: t.feed.feed, name: t.feed.description, maxAge: t.feed.maxAge, heartbeatMustFit: true });
+  }
   const rh = ROBINHOOD_ROUTED;
   checks.push({ network: "robinhood", kind: "feed", label: "USDG / USD feed (deploy-routed.js Robinhood loan asset)",
     address: rh.loanAsset.feed.feed, name: rh.loanAsset.feed.description, maxAge: rh.loanAsset.feed.maxAge, heartbeatMustFit: true });

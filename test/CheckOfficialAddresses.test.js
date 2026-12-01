@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { checkAll, report, discoverListUrls, isAllowed } = require("../scripts/check-official-addresses");
 const { ETHEREUM_ROUTED, ROBINHOOD_ROUTED } = require("../scripts/deploy-routed");
+const { ETHEREUM_PURCHASE_PLAN } = require("../scripts/deploy-purchase-plan");
 const { STOCKS } = require("../scripts/survey-robinhood-v4");
 
 /**
@@ -18,6 +19,9 @@ describe("check-official-addresses.js (production address confirmation)", functi
   const ethEntries = () => [
     { name: "ETH / USD", proxyAddress: ETHEREUM_ROUTED.wethUsdFeed.feed, contractAddress: OTHER, heartbeat: 3600, decimals: 8 },
     { name: "STETH / ETH", proxyAddress: ETHEREUM_ROUTED.pairCheckFeed.feed, contractAddress: "0x00000000000000000000000000000000000000a2", heartbeat: 86400, decimals: 18 },
+    // The Purchase Plan's feeds (ETH / USD is the same proxy as above).
+    { name: "USDC / USD", proxyAddress: ETHEREUM_PURCHASE_PLAN.loanAsset.feed.feed, contractAddress: "0x00000000000000000000000000000000000000a3", heartbeat: 82800, decimals: 8 },
+    { name: "BTC / USD", proxyAddress: ETHEREUM_PURCHASE_PLAN.assets[0].feed.feed, contractAddress: "0x00000000000000000000000000000000000000a4", heartbeat: 3600, decimals: 8 },
   ];
   const rhEntries = () => [
     { name: "USDG / USD", proxyAddress: ROBINHOOD_ROUTED.loanAsset.feed.feed, contractAddress: "0x00000000000000000000000000000000000000c1", heartbeat: 86400, decimals: 8 },
@@ -57,13 +61,13 @@ describe("check-official-addresses.js (production address confirmation)", functi
       [ETH_LIST]: ethEntries(),
       [RH_LIST]: rhEntries(),
     });
-    expect(r.results.map((x) => x.status)).to.deep.equal(Array(14).fill("PASS"));
+    expect(r.results.map((x) => x.status)).to.deep.equal(Array(17).fill("PASS"));
     expect(r.loaded.ethereum.sources).to.deep.equal([ETH_LIST]);
     expect(r.loaded.robinhood.sources).to.deep.equal([RH_LIST]);
     expect(status(r, "ETH / USD").detail).to.contain("heartbeat 3600s, our limit 7200s");
     expect(r.consistency.every((x) => x.status === "PASS")).to.equal(true);
     expect(status(r, "USDG / USD").detail).to.contain("heartbeat 86400s, our limit 90000s");
-    expect(report(r, quiet)).to.deep.equal({ pass: 34, fail: 0, unconfirmed: 0 });
+    expect(report(r, quiet)).to.deep.equal({ pass: 37, fail: 0, unconfirmed: 0 });
   });
 
   it("never accepts another network's list: an address only on Arbitrum's list fails for Ethereum", async function () {
@@ -126,7 +130,7 @@ describe("check-official-addresses.js (production address confirmation)", functi
     const { r } = await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rh });
     expect(status(r, "NVDA price feed").status).to.equal("PASS");
     expect(status(r, "NVDA Stock Token").status).to.equal("UNCONFIRMED");
-    expect(report(r, quiet)).to.deep.equal({ pass: 29, fail: 0, unconfirmed: 5 });
+    expect(report(r, quiet)).to.deep.equal({ pass: 32, fail: 0, unconfirmed: 5 });
   });
 
   it("when no list can be loaded, everything is UNCONFIRMED and only Chainlink hosts were contacted", async function () {
@@ -153,6 +157,26 @@ describe("check-official-addresses.js (production address confirmation)", functi
     const { r } = await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rhEntries() }, {}, readFile);
     const bad = r.consistency.filter((x) => x.status === "FAIL");
     expect(bad.map((x) => x.label)).to.deep.equal(["AMZN feed same in check-robinhood-feeds.js"]);
+  });
+
+  it("checks the Purchase Plan's three feeds: USDC / USD, BTC / USD for cbBTC, ETH / USD for WETH", async function () {
+    const { r } = await run({ [ETH_LIST]: ethEntries(), [RH_LIST]: rhEntries() });
+    const pp = r.results.filter((x) => x.label.startsWith("Purchase Plan:"));
+    expect(pp.map((x) => x.label)).to.deep.equal([
+      "Purchase Plan: USDC / USD feed for USDC (deploy-purchase-plan.js)",
+      "Purchase Plan: BTC / USD feed for cbBTC (deploy-purchase-plan.js)",
+      "Purchase Plan: ETH / USD feed for WETH (deploy-purchase-plan.js)",
+    ]);
+    expect(pp.every((x) => x.status === "PASS")).to.equal(true);
+    expect(pp[0].detail).to.contain("heartbeat 82800s, our limit 86400s");
+
+    // Chainlink's cbBTC feed in BTC's place would be caught by name.
+    const e = ethEntries();
+    e[3].name = "cbBTC / USD";
+    const r2 = (await run({ [ETH_LIST]: e, [RH_LIST]: rhEntries() })).r;
+    const btc = r2.results.find((x) => x.label.startsWith("Purchase Plan: BTC / USD"));
+    expect(btc.status).to.equal("FAIL");
+    expect(btc.detail).to.contain('"cbBTC / USD"');
   });
 
   it("finds list URLs in a page, absolute or relative, and drops other hosts", function () {

@@ -12,7 +12,10 @@
  * vault factory, and the price router once one is deployed; and, when the
  * record holds a routed deployment (deployed-addresses.json -> routed), the
  * routed registry, reserve, factory, PriceRouter and SwapExecutor too, named
- * "Routed …" in alerts; the shared identity registry is watched once):
+ * "Routed …" in alerts; and, when it holds a Purchase Plan deployment
+ * (-> purchasePlan), its registry, reserve, PriceRouter, SwapExecutor,
+ * PlanAssetSettings and PurchasePlanFactory, named "Purchase Plan …"; the
+ * shared identity registry is watched once):
  *   - every timelock ANNOUNCEMENT, cancellation and execution, described in
  *     plain words where it can be decoded, with when it becomes executable;
  *   - 🚨 an announcement that is NOT in our scripts' record
@@ -76,6 +79,8 @@ const WATCHED = [
   ["vaultFactory", "VaultFactory"],
   ["priceRouter", "PriceRouter"],     // aggregator build (NOT AUDITED), once deployed
   ["swapExecutor", "SwapExecutor"],   // aggregator build (NOT AUDITED), routed product
+  ["planAssetSettings", "PlanAssetSettings"],   // Purchase Plan (NOT AUDITED)
+  ["planFactory", "PurchasePlanFactory"],       // Purchase Plan (NOT AUDITED)
 ];
 
 // Events that are NOT timelocked but change who controls what, or the risk settings.
@@ -97,6 +102,11 @@ const INSTANT_EVENTS = {
   TokenSourceSet: true, PairSourceSet: true, MaxPositionSet: false,
   // SwapExecutor: an approved aggregator may be handed the vaults' tokens on every routed trade.
   AggregatorAdded: true, AggregatorRemoved: false,
+  // Purchase Plan. Instant changes are tightenings (a higher down payment, a
+  // lower cap, a delisting, a lower maximum rate): reported, not urgent. Every
+  // loosening waits on the timelock and is announced first.
+  AssetTermsSet: false, AssetDelisted: false, PlanTermsSet: false,
+  MaxAprSet: false, RequiredClaimsSet: false, TreasurySet: true,
 };
 
 /**
@@ -116,6 +126,7 @@ function watchedContracts(record) {
   };
   addFrom(record, "");
   addFrom(record.routed, "Routed ");
+  addFrom(record.purchasePlan, "Purchase Plan ");
   return out;
 }
 

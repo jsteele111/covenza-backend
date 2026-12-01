@@ -81,6 +81,10 @@ const ETHEREUM_PURCHASE_PLAN = {
   chainId: 1n,
   uniswapFactory: ETHEREUM.uniswapFactory,
   swapRouter02: ETHEREUM.swapRouter02,
+  // Uniswap's QuoterV2 (Uniswap's deployment table): read-only, used by
+  // check-purchase-plan-config.js to measure the cost of selling ten times the
+  // largest plan without trading.
+  quoterV2: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
   outageDetection: false,              // Ethereum has no single block producer
   loanAsset: {
     symbol: "USDC", address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6,
@@ -383,8 +387,9 @@ async function deployPurchasePlan(o) {
     treasury: o.treasury,
     intendedOperatorSafe: o.operatorSafe || null,
     loanAsset: la.symbol,
+    loanAssetDecimals: Number(la.decimals),
     tokens: Object.fromEntries([la, ...chain.assets].map((t) => [t.symbol, t.address])),
-    uniswap: { factory: chain.uniswapFactory, router: chain.swapRouter02,
+    uniswap: { factory: chain.uniswapFactory, router: chain.swapRouter02, quoterV2: chain.quoterV2 || null,
       pools: Object.fromEntries(chain.assets.map((a) => [a.symbol, { pool: pools[a.symbol], fee: a.poolFee, minLiquidity: String(minLiquidity[a.symbol]) }])) },
     prices: Object.fromEntries([la, ...chain.assets].map((t) => [t.symbol, {
       feed: feeds[t.symbol].feed, description: t.feed.description, maxAge: feeds[t.symbol].maxAge,
@@ -406,6 +411,8 @@ async function deployPurchasePlan(o) {
       "cbBTC is priced from Chainlink's bitcoin feed; if cbBTC trades more than 2% away from it, purchases and sales wait.",
     ] : ["TEST NETWORK: test tokens and settings only."],
     deployedAt: new Date().toISOString(),
+    // Plans cannot start before this block: check-purchase-plan-config.js searches from here.
+    deployedBlock: await ethers.provider.getBlockNumber(),
   };
   fs.writeFileSync(addressesPath, JSON.stringify(all, null, 2));
   log(`\nRecorded under "${network}" -> "purchasePlan" in ${path.basename(addressesPath)}`);
