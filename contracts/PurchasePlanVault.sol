@@ -17,6 +17,12 @@ interface IPlanIdentity {
     function isVerified(address wallet) external view returns (bool);
 }
 
+/// @dev The notices the vault sends its factory (PurchasePlanFactory).
+interface IPlanFactoryNotices {
+    function onPrincipalRepaid(uint256 amount) external;
+    function onClosed() external;
+}
+
 /// @dev What the vault reads from the shared AssetRegistry: the entry limit
 ///      for the day-0 purchase, and the sale tolerance after a default.
 interface IEntryLimit {
@@ -25,7 +31,7 @@ interface IEntryLimit {
 }
 
 /**
- * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build steps 2 to 4)
+ * @title PurchasePlanVault  (NOT AUDITED — Purchase Plan build steps 2 to 5)
  * @notice One buyer's Purchase Plan: buys the asset on day 0 with the down
  *         payment and the loan together, holds it while the buyer pays weekly
  *         instalments, and delivers it when the plan is paid off.
@@ -83,6 +89,12 @@ interface IEntryLimit {
  *              buyer's surplus is held until the buyer passes the identity
  *              check again. Nobody holds a power to release it (scenario 14).
  *           4. DELISTING leaves an open plan's terms untouched (scenario 16).
+ *
+ *         STEP 5: the vault tells its factory when loan principal is repaid
+ *         (so a re-lending offer regains room) and when the plan closes (so
+ *         the asset's cap is freed). A notice that fails is ignored: it can
+ *         never block a buyer's payment, and a missed notice only leaves the
+ *         factory's limits tighter than they need be, never looser.
  *
  *         THE BUYER CANNOT TRADE THE ASSET. There is no swap function during
  *         the plan. The asset leaves the vault only by delivery to the buyer,
@@ -432,10 +444,13 @@ contract PurchasePlanVault {
         }
         uint256 toBuyer = held - toLender;
 
+        uint256 principalClosed = balance;
         assetHeld = 0;
         balance = 0;
         state = State.PaidInKind;
         emit PaidInKind(owedTotal, toLender, toBuyer, priced);
+        _notifyRepaid(principalClosed);
+        _notifyClosed();
         _pay(asset, lender, toLender);
         _pay(asset, buyer, toBuyer);
     }
@@ -630,6 +645,8 @@ contract PurchasePlanVault {
 
         balance = 0;
         state = State.Sold;
+        _notifyRepaid(principalOwed);
+        _notifyClosed();
         interestPaid += interestReceived;
         protocolFeesPaid += fee;
         sale = SaleOutcome(soldFor, owedTotal, fromSale, drawn, bounty, fee, rest, msg.sender, via);
@@ -673,6 +690,7 @@ contract PurchasePlanVault {
         interestPaid     += interest;
         lateFeesPaid     += lateFee;
         protocolFeesPaid += fee;
+        _notifyRepaid(principalPart);
 
         _pay(loanAsset, lender, total - fee);
         _pay(loanAsset, treasury, fee);
@@ -680,10 +698,21 @@ contract PurchasePlanVault {
 
     function _deliver() internal {
         state = State.PaidOff;
+        _notifyClosed();
         uint256 amount = assetHeld;
         assetHeld = 0;
         _pay(asset, buyer, amount);
         emit Delivered(buyer, amount);
+    }
+
+    /// @dev Notices to the factory. A failure is ignored (see STEP 5 above).
+    function _notifyRepaid(uint256 amount) internal {
+        if (amount == 0) { return; }
+        try IPlanFactoryNotices(factory).onPrincipalRepaid(amount) {} catch {}
+    }
+
+    function _notifyClosed() internal {
+        try IPlanFactoryNotices(factory).onClosed() {} catch {}
     }
 
     function _pay(address token, address to, uint256 amount) internal {
