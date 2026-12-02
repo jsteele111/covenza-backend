@@ -4,8 +4,8 @@
  * WHAT IS SEPARATE AND WHAT IS SHARED (decision of 1 December 2026):
  *   - Its OWN asset registry and price module. The routed product's registry
  *     approves the wstETH/WETH pool only, and its safety rests on that; the
- *     Purchase Plan needs the cbBTC/USDC and WETH/USDC pools, which must never
- *     be approved there. Its own registry keeps the two apart.
+ *     Purchase Plan needs dollar pools (WETH/USDC), which must never be
+ *     approved there. Its own registry keeps the two apart.
  *   - Its OWN protection reserve and swap module (design sheet): a reserve
  *     pays only the plans of the one factory wired to it, and the swap module
  *     serves only vaults that reserve knows.
@@ -18,12 +18,16 @@
  *   -> PriceRouter -> SwapExecutor -> PlanAssetSettings -> PurchasePlanVault
  *   template -> PurchasePlanFactory -> PurchasePlanLens.
  *
+ * ETHEREUM IS ETH ONLY (decision of 2 December 2026, Build Plan v2 design
+ * choice 5): the exit-depth survey of 1 December found no usable cbBTC pool on
+ * Ethereum at any fee tier. Bitcoin is offered on Base (its own configuration,
+ * a later step). The contracts are unchanged: they take any asset that passes
+ * the listing standard.
+ *
  * PRICES (decision of 1 December 2026): each token from its own Chainlink
  * dollar feed, confirmed against Chainlink's official Ethereum list:
  *   USDC  USDC / USD (23-hour heartbeat, 0.25%), checked against the WETH/USDC pool within 2%
  *   WETH  ETH / USD (1-hour heartbeat, 0.5%)
- *   cbBTC BTC / USD (1-hour heartbeat, 0.5%), checked against the cbBTC/USDC pool within 2%,
- *         so a cbBTC that trades away from bitcoin is refused rather than priced
  *
  * LAUNCH TERMS (product note v2 and decisions of 29 Nov - 1 Dec 2026):
  *   bitcoin 15% down, 0.5% fee, 10% reserve limit; ether 25%, 0.3%, 10%;
@@ -32,10 +36,12 @@
  *   maximum rate 20% a year; buyers need the full identity check, lenders
  *   sanctions screening; the reserve pays draws in order until empty.
  *
- * NOT YET SET, so a production deployment is REFUSED until they are:
- *   - each asset's LARGEST PLAN and CAP ON OPEN PLANS (SURVEY below): they
- *     come from the exit-depth test (selling ten times the largest plan must
- *     cost no more than 2%);
+ * LARGEST PLAN AND CAP (approved by Jamie 2 December 2026, from
+ * measure-plan-exit-depth.js on 1 December: WETH/USDC 0.05% measured $140,125):
+ *   WETH largest plan $65,000, cap on open plans $650,000. RE-MEASURE just
+ *   before launch; lower them (instant) if the pool has thinned.
+ *
+ * NOT YET SET, so a production deployment is REFUSED until it is:
  *   - the REVOKED-IDENTITY POLICY, which the partner chooses: set
  *     REVOKED_POLICY to run-to-end, default-pay-surplus or default-hold-surplus.
  *
@@ -66,7 +72,6 @@ const { ETHEREUM_ROUTED, checkFeed, approveDollarPools } = require("./deploy-rou
 
 const H = 3600;
 const DAY = 86400;
-const SURVEY = null;                 // from the exit-depth test; deploy refused until set
 const DRAW_CAP_BPS = 2000;           // the reserve's own cap per draw: above every asset's limit (the vault applies the asset's)
 const MIN_DEPTH_SHARE = 4n;          // minimum pool depth = in-range depth now / 4, as for the routed product
 
@@ -91,15 +96,13 @@ const ETHEREUM_PURCHASE_PLAN = {
     feed: { feed: "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6", maxAge: 24 * H, description: "USDC / USD" },
     check: { token: "WETH", gapBps: 200 },
   },
+  // ETH only (decision of 2 December 2026); sizes approved the same day.
   assets: [
-    { symbol: "cbBTC", address: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", decimals: 8, poolFee: 500,
-      feed: { feed: "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", maxAge: 2 * H, description: "BTC / USD" },
-      check: { token: "USDC", gapBps: 200 },
-      terms: { downPaymentBps: 1500, protectionFeeBps: 50, reserveLimitBps: 1000, maxPlanValue: SURVEY, openPlanCap: SURVEY } },
     { symbol: "WETH", address: ETHEREUM.weth, decimals: 18, poolFee: 500,
       feed: { feed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", maxAge: 2 * H, description: "ETH / USD" },
       check: null,
-      terms: { downPaymentBps: 2500, protectionFeeBps: 30, reserveLimitBps: 1000, maxPlanValue: SURVEY, openPlanCap: SURVEY } },
+      terms: { downPaymentBps: 2500, protectionFeeBps: 30, reserveLimitBps: 1000,
+        maxPlanValue: 65_000n * 10n ** 6n, openPlanCap: 650_000n * 10n ** 6n } },
   ],
   aggregators: ETHEREUM_ROUTED.aggregators,
 };
@@ -408,7 +411,8 @@ async function deployPurchasePlan(o) {
       "Purchase Plan: not audited.",
       "It has its own protection reserve: it never draws on another product's reserve, and no other reserve covers it.",
       "A payment to an address its token issuer has blocked is held in the plan, not lost, and can be claimed only by that address once unblocked.",
-      "cbBTC is priced from Chainlink's bitcoin feed; if cbBTC trades more than 2% away from it, purchases and sales wait.",
+      ...(chain.assets.some((a) => a.symbol === "cbBTC")
+        ? ["cbBTC is priced from Chainlink's bitcoin feed; if cbBTC trades more than 2% away from it, purchases and sales wait."] : []),
     ] : ["TEST NETWORK: test tokens and settings only."],
     deployedAt: new Date().toISOString(),
     // Plans cannot start before this block: check-purchase-plan-config.js searches from here.

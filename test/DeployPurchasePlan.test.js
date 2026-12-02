@@ -137,29 +137,29 @@ describe("Purchase Plan deployment: deploy-purchase-plan.js, then plans through 
   after(() => { const p = readPending(); delete p[NET]; writePending(p); });
 
   // ------------------------------------------------------------------
-  describe("The built-in Ethereum configuration (decisions of 1 December 2026)", function () {
+  describe("The built-in Ethereum configuration (decisions of 1 and 2 December 2026)", function () {
     it("is the production configuration for mainnet, with the confirmed addresses and standard feeds", function () {
       const c = ETHEREUM_PURCHASE_PLAN;
       expect(PURCHASE_PLAN_PRODUCTION.mainnet).to.equal(c);
       expect(c.loanAsset.address).to.equal("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
       expect(c.loanAsset.feed.feed).to.equal("0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6");
-      const btc = c.assets.find((a) => a.symbol === "cbBTC");
-      expect(btc.address).to.equal("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
-      expect(btc.decimals).to.equal(8);
-      expect(btc.feed).to.deep.include({ feed: "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", description: "BTC / USD" });
-      expect(btc.check).to.deep.equal({ token: "USDC", gapBps: 200 });
-      expect(c.assets.find((a) => a.symbol === "WETH").feed.feed).to.equal("0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419");
+      // ETH only on Ethereum (2 December 2026): no usable cbBTC pool there; bitcoin goes on Base.
+      expect(c.assets.map((a) => a.symbol)).to.deep.equal(["WETH"]);
+      expect(c.assets[0].feed).to.deep.include({ feed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", description: "ETH / USD" });
       expect(c.outageDetection).to.equal(false);
     });
 
-    it("carries the launch terms: bitcoin 15% / 0.5% / 10%, ether 25% / 0.3% / 10%", function () {
-      const [btc, eth] = ETHEREUM_PURCHASE_PLAN.assets;
-      expect([btc.terms.downPaymentBps, btc.terms.protectionFeeBps, btc.terms.reserveLimitBps]).to.deep.equal([1500, 50, 1000]);
+    it("carries the launch terms for ether, 25% / 0.3% / 10%, and the approved sizes: largest plan $65,000, cap $650,000", function () {
+      const [eth] = ETHEREUM_PURCHASE_PLAN.assets;
       expect([eth.terms.downPaymentBps, eth.terms.protectionFeeBps, eth.terms.reserveLimitBps]).to.deep.equal([2500, 30, 1000]);
+      expect(eth.terms.maxPlanValue).to.equal(USDC(65_000));
+      expect(eth.terms.openPlanCap).to.equal(USDC(650_000));
     });
 
-    it("is refused until the exit-depth test sets each asset's largest plan and cap", function () {
-      expect(() => validatePlanChain(ETHEREUM_PURCHASE_PLAN)).to.throw(/largest plan and cap on open plans are not set yet/);
+    it("is complete: the configuration check passes, and an asset with no sizes is still refused", function () {
+      expect(() => validatePlanChain(ETHEREUM_PURCHASE_PLAN)).to.not.throw();
+      const unset = { ...ETHEREUM_PURCHASE_PLAN, assets: [{ ...ETHEREUM_PURCHASE_PLAN.assets[0], terms: { ...ETHEREUM_PURCHASE_PLAN.assets[0].terms, maxPlanValue: null } }] };
+      expect(() => validatePlanChain(unset)).to.throw(/largest plan and cap on open plans are not set yet/);
     });
 
     it("refuses unsafe settings before anything is sent", function () {
