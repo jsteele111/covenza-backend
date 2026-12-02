@@ -69,6 +69,7 @@ const { envFileFor, requireTypedConfirmation } = require("./lib/production-env")
 const { sendOrQueue, readPending, writePending, isEntry, fmt } = require("./lib/timelock");
 const { ETHEREUM, TIERS, TIMELOCK_DELAY, EXPECTED } = require("./deploy-ethereum-carry");
 const { ETHEREUM_ROUTED, checkFeed, approveDollarPools } = require("./deploy-routed");
+const { BEBOP_RFQ_ROUTE } = require("./lib/bebop");
 
 const H = 3600;
 const DAY = 86400;
@@ -104,7 +105,10 @@ const ETHEREUM_PURCHASE_PLAN = {
       terms: { downPaymentBps: 2500, protectionFeeBps: 30, reserveLimitBps: 1000,
         maxPlanValue: 65_000n * 10n ** 6n, openPlanCap: 650_000n * 10n ** 6n } },
   ],
-  aggregators: ETHEREUM_ROUTED.aggregators,
+  // KyberSwap and 1inch (as the routed product), plus Bebop's RFQ router for
+  // purchases (Build Plan v2 design choice 4; Bebop venue review, 2 Dec 2026):
+  // the router only, its swap function only, never settle.
+  aggregators: [...ETHEREUM_ROUTED.aggregators, BEBOP_RFQ_ROUTE],
 };
 
 const LAUNCH = {

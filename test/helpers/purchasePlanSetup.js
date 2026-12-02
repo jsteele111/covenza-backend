@@ -37,10 +37,11 @@ function isqrt(n) { if (n < 2n) return n; let x = n, y = (x + 1n) / 2n; while (y
  * each announces. Options: network (default "hardhat"), delay (default 1
  * hour), withQuoter (default true), record (an existing network entry to
  * merge into, e.g. a carry deployment's), poolUsd (each pool side, default
- * $50M), keepPending (leave the deployment's announcements unexecuted).
+ * $50M), keepPending (leave the deployment's announcements unexecuted),
+ * extraAggregators (more approved routes, e.g. a stand-in Bebop router).
  */
 async function setupPurchasePlan({ ethers, deployer, buyer, lender, network = "hardhat", delay = H, withQuoter = true,
-  record = null, poolUsd = 50_000_000, keepPending = false } = {}) {
+  record = null, poolUsd = 50_000_000, keepPending = false, extraAggregators = [] } = {}) {
   const USDC = (x) => ethers.parseUnits(String(x), 6);
   const A = (c) => c.getAddress();
   const quiet = () => {};
@@ -114,7 +115,7 @@ async function setupPurchasePlan({ ethers, deployer, buyer, lender, network = "h
         check: null, terms: terms(2500, 30) },
     ],
     aggregators: [{ name: "Test aggregator", target: await A(agg), spender: await A(agg),
-      functions: [ethers.id("swap(address,address,uint256)").slice(0, 10)] }],
+      functions: [ethers.id("swap(address,address,uint256)").slice(0, 10)] }, ...extraAggregators],
   };
 
   async function executePending() {

@@ -149,6 +149,14 @@ describe("Purchase Plan deployment: deploy-purchase-plan.js, then plans through 
       expect(c.outageDetection).to.equal(false);
     });
 
+    it("approves KyberSwap, 1inch and Bebop's RFQ router: the router only, its swap function only (design choice 4)", function () {
+      const c = ETHEREUM_PURCHASE_PLAN;
+      expect(c.aggregators.map((a) => a.name)).to.deep.equal(["KyberSwap", "1inch", "Bebop (RFQ)"]);
+      const b = c.aggregators[2];
+      expect(b).to.deep.equal({ name: "Bebop (RFQ)", target: "0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A",
+        spender: "0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A", functions: ["0x9586d0e8"] });
+    });
+
     it("carries the launch terms for ether, 25% / 0.3% / 10%, and the approved sizes: largest plan $65,000, cap $650,000", function () {
       const [eth] = ETHEREUM_PURCHASE_PLAN.assets;
       expect([eth.terms.downPaymentBps, eth.terms.protectionFeeBps, eth.terms.reserveLimitBps]).to.deep.equal([2500, 30, 1000]);
