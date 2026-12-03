@@ -121,6 +121,24 @@ const LAUNCH = {
 };
 
 const PURCHASE_PLAN_PRODUCTION = { mainnet: ETHEREUM_PURCHASE_PLAN };
+
+/**
+ * The schedule a deployment uses. Production: LAUNCH, always. A TEST network's
+ * chain file may shorten it with testSchedule { instalmentInterval,
+ * gracePeriod } (Build Plan v2 step 8, decision of 3 Dec 2026: 3 daily
+ * instalments and a 1-day grace on Sepolia, so a default can be shown on day
+ * 2). Never below the contracts' own limits (1 day each), and refused on a
+ * production network.
+ */
+function launchFor(chain, production) {
+  const t = chain.testSchedule;
+  if (!t) return LAUNCH;
+  if (production) throw new Error("A test schedule is refused on a production network.");
+  const interval = Number(t.instalmentInterval), grace = Number(t.gracePeriod);
+  if (!(interval >= DAY && interval <= 31 * DAY)) throw new Error("testSchedule.instalmentInterval must be 1 to 31 days (the contract's limits).");
+  if (!(grace >= DAY && grace <= 7 * DAY)) throw new Error("testSchedule.gracePeriod must be 1 to 7 days (the contract's limits).");
+  return { ...LAUNCH, instalmentInterval: interval, plan: { ...LAUNCH.plan, gracePeriod: grace } };
+}
 const DEFAULT_ADDRESSES_PATH = path.join(__dirname, "..", "deployed-addresses.json");
 
 /** Refuses an incomplete or unsafe chain configuration before anything is sent. */
@@ -194,6 +212,8 @@ async function deployPurchasePlan(o) {
   }
   const revokedPolicy = policy ?? 0;
   const la = chain.loanAsset;
+  const launch = launchFor(chain, production);
+  if (launch !== LAUNCH) log(`TEST SCHEDULE: ${launch.instalmentCount} instalments every ${launch.instalmentInterval / DAY} day(s), grace ${launch.plan.gracePeriod / DAY} day(s). Mainnet: weekly, 2-day grace.`);
 
   guardProductionConfig(network, {
     timelockDelay: delay,
@@ -312,11 +332,11 @@ async function deployPurchasePlan(o) {
   }
 
   // --- 6. Settings, template, factory, lens --------------------------------
-  const lateFee = BigInt(LAUNCH.plan.lateFeeUnits) * 10n ** BigInt(la.decimals);
-  const planTerms = { gracePeriod: LAUNCH.plan.gracePeriod, lateFee, inKindWait: LAUNCH.plan.inKindWait,
-    bountyRatePerHourBps: LAUNCH.plan.bountyRatePerHourBps, bountyCapBps: LAUNCH.plan.bountyCapBps, protocolFeeBps: LAUNCH.plan.protocolFeeBps };
+  const lateFee = BigInt(launch.plan.lateFeeUnits) * 10n ** BigInt(la.decimals);
+  const planTerms = { gracePeriod: launch.plan.gracePeriod, lateFee, inKindWait: launch.plan.inKindWait,
+    bountyRatePerHourBps: launch.plan.bountyRatePerHourBps, bountyCapBps: launch.plan.bountyCapBps, protocolFeeBps: launch.plan.protocolFeeBps };
   const settings = await (await ethers.getContractFactory("PlanAssetSettings", deployer)).deploy(
-    deployer.address, delay, la.address, LAUNCH.instalmentCount, LAUNCH.instalmentInterval, revokedPolicy,
+    deployer.address, delay, la.address, launch.instalmentCount, launch.instalmentInterval, revokedPolicy,
     await registry.getAddress(), await router.getAddress(), planTerms);
   await settings.waitForDeployment();
   const template = await (await ethers.getContractFactory("PurchasePlanVault", deployer)).deploy(
@@ -324,7 +344,7 @@ async function deployPurchasePlan(o) {
   await template.waitForDeployment();
   const factory = await (await ethers.getContractFactory("PurchasePlanFactory", deployer)).deploy(
     deployer.address, delay, await settings.getAddress(), await template.getAddress(), await reserve.getAddress(), kycAddr,
-    o.treasury, LAUNCH.maxAprBps, LAUNCH.buyerClaims, LAUNCH.lenderClaims);
+    o.treasury, launch.maxAprBps, launch.buyerClaims, launch.lenderClaims);
   await factory.waitForDeployment();
   const lens = await (await ethers.getContractFactory("PurchasePlanLens", deployer)).deploy();
   await lens.waitForDeployment();
@@ -404,7 +424,7 @@ async function deployPurchasePlan(o) {
       checkToken: t.check ? t.check.token : null, checkGapBps: t.check ? t.check.gapBps : 0 }])),
     assetTerms: Object.fromEntries(chain.assets.map((a) => [a.symbol, {
       ...a.terms, maxPlanValue: String(a.terms.maxPlanValue), openPlanCap: String(a.terms.openPlanCap) }])),
-    launch: { ...LAUNCH, plan: { ...LAUNCH.plan, lateFee: String(lateFee) }, revokedPolicy: Object.keys(REVOKED_POLICIES)[revokedPolicy] },
+    launch: { ...launch, plan: { ...launch.plan, lateFee: String(lateFee) }, revokedPolicy: Object.keys(REVOKED_POLICIES)[revokedPolicy] },
     aggregators: chain.aggregators.map((a) => ({ ...a, status: aggregatorStatus[a.name] })),
     timelockDelay: delay,
     deployer: deployer.address,
@@ -513,4 +533,4 @@ if (require.main === module) {
 }
 
 module.exports = { deployPurchasePlan, listPurchasePlanAssets, validatePlanChain, revokedPolicyFrom,
-  ETHEREUM_PURCHASE_PLAN, PURCHASE_PLAN_PRODUCTION, LAUNCH, REVOKED_POLICIES, loadPlanChainFile };
+  ETHEREUM_PURCHASE_PLAN, PURCHASE_PLAN_PRODUCTION, LAUNCH, REVOKED_POLICIES, loadPlanChainFile, launchFor };
