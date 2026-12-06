@@ -153,6 +153,51 @@ describe("Sepolia rehearsal for the Purchase Plan, run locally end to end (build
     expect(lines[lines.length - 1]).to.match(/^Plan B: Sold for [\d.]+ tUSDC\. Lender [\d.]+ \(owed [\d.]+\), reserve 0\.0/);
   });
 
+  it("sell with PLAN (6 Dec 2026): refuses a non-address, an address that is not a plan, and a closed plan, sending no sale; sells a named open plan after its grace", async function () {
+    const r = record().purchasePlan;
+    const demo = r.demo;
+    const refused = async (plan, re) => {
+      let err;
+      try { await phase("sell", { plan }); } catch (e) { err = e; }
+      expect(String(err && err.message)).to.match(re);
+    };
+    await refused("0x1234", /PLAN is not an address/);
+    await refused(lender.address, /is not a plan made by this deployment's factory/);
+    await refused(demo.planA, /is already closed/);   // paid off
+    await refused(demo.planB, /is already closed/);   // sold
+
+    // A plan started outside the script, as from the website: a new offer, a new plan.
+    const usdc = await ethers.getContractAt("MockERC20", r.tokens.USDC);
+    const factory = await ethers.getContractAt("PurchasePlanFactory", r.planFactory);
+    const price = 1_111n * 10n ** 6n;
+    const [down, fee, loan] = await factory.quoteStart(r.tokens.WETH, price);
+    await (await usdc.mint(lender.address, loan)).wait();
+    await (await usdc.approve(r.planFactory, loan)).wait();
+    await phase("refresh-feeds");
+    const posted = await (await factory.postOffer(r.tokens.WETH, 1200, 1_000_000n, loan, loan, 30 * DAY, false)).wait();
+    const offerId = factory.interface.parseLog(posted.logs.find((l) => l.address.toLowerCase() === r.planFactory.toLowerCase())).args.id;
+    await (await usdc.connect(buyer).mint(buyer.address, down + fee)).wait();
+    await (await usdc.connect(buyer).approve(r.planFactory, down + fee)).wait();
+    const started = await (await factory.connect(buyer).startPlan(offerId, price, { target: ethers.ZeroAddress, data: "0x" }, 1n)).wait();
+    const planD = started.logs.filter((l) => l.address.toLowerCase() === r.planFactory.toLowerCase())
+      .map((l) => factory.interface.parseLog(l)).find((e) => e && e.name === "PlanCreated").args.vault;
+
+    expect(await phase("sell", { plan: planD.toLowerCase() })).to.equal(false);   // any letter case is accepted
+    expect(lines[lines.length - 1]).to.match(new RegExp(`Plan ${planD} cannot be sold yet`));
+    const v = await ethers.getContractAt("PurchasePlanVault", planD);
+    await time.increaseTo((await v.dueDate(1)) + BigInt(DAY) + 3600n);
+    expect(await phase("sell", { plan: planD })).to.equal(true);
+    expect(await v.state()).to.equal(3n);   // Sold
+    const s = await v.sale();
+    expect(s.soldBy).to.equal(seller.address);
+    expect(s.lenderFromSale).to.equal(s.owedToLender);
+    expect(s.bounty).to.be.greaterThan(0n);   // a keeper, not a party, so the reward is paid
+    expect(lines[lines.length - 1]).to.match(new RegExp(`^Plan ${planD}: Sold for`));
+
+    await phase("status", { plan: planD });
+    expect(lines[lines.length - 1]).to.match(new RegExp(`Plan named by PLAN ${planD}: Sold`));
+  });
+
   it("status shows both plans; and the demo refuses a production network", async function () {
     await phase("status");
     const t = lines.slice(-2).join("\n");

@@ -24,10 +24,16 @@
  *                  ended (day 2 or later), the seller sells it through the pool
  *   status         shows both plans
  *
+ * PLAN=<address> (6 December 2026) names another plan for sell and status,
+ * instead of plan B: plan B was paid off from the website, so the sale is
+ * rehearsed on a plan started there. It must be a plan made by this
+ * deployment's factory and still open, or no sale is sent.
+ *
  * Every transaction is printed with its Etherscan link, to check there.
  *
  * Usage (PowerShell):
  *   $env:PHASE="open"; npx hardhat run scripts/plan-demo-sepolia.js --network sepolia
+ *   $env:PLAN="0x…"; $env:PHASE="sell"; npx hardhat run scripts/plan-demo-sepolia.js --network sepolia
  */
 const fs = require("fs");
 const path = require("path");
@@ -139,27 +145,48 @@ async function payOff(c) {
     `about ${c.ethers.formatUnits(owed, 6)} tUSDC paid (${c.ethers.formatUnits(interest, 6)} interest).`);
 }
 
-async function sell(c) {
-  const b = c.pp.demo && c.pp.demo.planB;
-  if (!b) throw new Error("No plan B recorded: run PHASE=open first.");
+/**
+ * The plan to sell: the one named by PLAN, or plan B. A named plan must be an
+ * address, a plan made by this deployment's factory, and still open; anything
+ * else is refused before a transaction is sent, so a typo cannot reach
+ * another contract.
+ */
+async function pickPlan(c, plan) {
+  if (!plan) {
+    const b = c.pp.demo && c.pp.demo.planB;
+    if (!b) throw new Error("No plan B recorded: run PHASE=open first.");
+    return { address: b, name: "Plan B" };
+  }
+  if (!c.ethers.isAddress(plan)) throw new Error(`PLAN is not an address: ${plan}. No sale was sent.`);
+  const address = c.ethers.getAddress(plan);
+  const rec = await c.factory.planOf(address);
+  if (!rec.isPlan) throw new Error(`${address} is not a plan made by this deployment's factory (${c.pp.planFactory}). No sale was sent.`);
+  if (rec.closed) throw new Error(`${address} is already closed (paid off or sold). No sale was sent.`);
+  return { address, name: `Plan ${address}` };
+}
+
+async function sell(c, plan) {
+  const { address: b, name } = await pickPlan(c, plan);
   const v = await c.plan(b, c.seller);
   const grace = BigInt(c.pp.launch.plan.gracePeriod);
   const opens = (await v.dueDate(1)) + grace;
   const now = BigInt((await c.ethers.provider.getBlock("latest")).timestamp);
   if (now <= opens) {
-    c.log(`Plan B cannot be sold yet: its grace period ends ${new Date(Number(opens) * 1000).toISOString()} (in about ${Math.ceil(Number(opens - now) / 3600)} hours).`);
+    c.log(`${name} cannot be sold yet: its grace period ends ${new Date(Number(opens) * 1000).toISOString()} (in about ${Math.ceil(Number(opens - now) / 3600)} hours).`);
     return false;
   }
-  await c.tx(`plan B sold through the pool by ${c.seller.address}`, v.sell(POOL, 1n));
+  await c.tx(`${name} sold through the pool by ${c.seller.address}`, v.sell(POOL, 1n));
   const s = await v.sale();
   const f = (x) => c.ethers.formatUnits(x, 6);
-  c.log(`Plan B: ${STATES[Number(await v.state())]} for ${f(s.soldFor)} tUSDC. Lender ${f(s.lenderFromSale)} (owed ${f(s.owedToLender)}), ` +
+  c.log(`${name}: ${STATES[Number(await v.state())]} for ${f(s.soldFor)} tUSDC. Lender ${f(s.lenderFromSale)} (owed ${f(s.owedToLender)}), ` +
     `reserve ${f(s.reserveDrawn)}, seller's bounty ${f(s.bounty)}, buyer ${f(s.buyerReceived)}.`);
   return true;
 }
 
-async function status(c) {
-  for (const [name, a] of [["A", c.pp.demo && c.pp.demo.planA], ["B", c.pp.demo && c.pp.demo.planB]]) {
+async function status(c, plan) {
+  const list = [["A", c.pp.demo && c.pp.demo.planA], ["B", c.pp.demo && c.pp.demo.planB]];
+  if (plan) list.push(["named by PLAN", c.ethers.getAddress(plan)]);
+  for (const [name, a] of list) {
     if (!a) { c.log(`Plan ${name}: not started.`); continue; }
     const v = await c.plan(a);
     const st = STATES[Number(await v.state())];
@@ -173,7 +200,7 @@ async function status(c) {
 }
 
 /** Runs one phase. Returns whatever the phase returns. */
-async function runPhase({ ethers, phase, network, addressesPath = DEFAULT_ADDRESSES_PATH, amount, price, log = console.log }) {
+async function runPhase({ ethers, phase, network, addressesPath = DEFAULT_ADDRESSES_PATH, amount, price, plan, log = console.log }) {
   if (isProduction(network)) throw new Error(`Refusing to run on ${network}: test networks only.`);
   const record = JSON.parse(fs.readFileSync(addressesPath, "utf8"))[network] || {};
   const c = await ctx({ ethers, record, network, log });
@@ -184,8 +211,8 @@ async function runPhase({ ethers, phase, network, addressesPath = DEFAULT_ADDRES
   if (phase === "grant") return grant(c, network);
   if (phase === "open") return open(c, price ?? 2_000n * 10n ** 6n, record, addressesPath, network);
   if (phase === "pay-off") return payOff(c);
-  if (phase === "sell") return sell(c);
-  if (phase === "status") return status(c);
+  if (phase === "sell") return sell(c, plan);
+  if (phase === "status") return status(c, plan);
   throw new Error("PHASE must be one of refresh-feeds, fund-reserve, grant, open, pay-off, sell, status.");
 }
 
@@ -193,7 +220,8 @@ async function main() {
   const hre = require("hardhat");
   const units = (v) => (v ? BigInt(Math.round(Number(v) * 1e6)) : undefined);
   await runPhase({ ethers: hre.ethers, phase: process.env.PHASE, network: hre.network.name,
-    addressesPath: process.env.ADDRESSES_FILE || DEFAULT_ADDRESSES_PATH, amount: units(process.env.AMOUNT), price: units(process.env.PRICE) });
+    addressesPath: process.env.ADDRESSES_FILE || DEFAULT_ADDRESSES_PATH, amount: units(process.env.AMOUNT), price: units(process.env.PRICE),
+    plan: process.env.PLAN || undefined });
 }
 
 module.exports = { runPhase };
