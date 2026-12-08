@@ -9,6 +9,8 @@ const { deployPurchasePlan, listPurchasePlanAssets, loadPlanChainFile, launchFor
 const { runPhase } = require("../scripts/plan-demo-sepolia");
 const { checkPurchasePlanConfig } = require("../scripts/check-purchase-plan-config");
 const { readPending, writePending } = require("../scripts/lib/timelock");
+const { transferControl, rolesFor } = require("../scripts/transfer-control");
+const { acceptRoles } = require("../scripts/safe-accept-roles");
 
 /**
  * Purchase Plan build step 8: the Sepolia rehearsal scripts, run locally end
@@ -206,5 +208,44 @@ describe("Sepolia rehearsal for the Purchase Plan, run locally end to end (build
     let err;
     try { await runPhase({ ethers, phase: "status", network: "mainnet", addressesPath, log }); } catch (e) { err = e; }
     expect(String(err && err.message)).to.match(/Refusing to run on mainnet/);
+  });
+
+  it("handover (8 Dec 2026): PRODUCT=plan nominates every Purchase Plan role to the operator Safe, the Safe accepts, then the old key is refused and the Safe governs", async function () {
+    const quiet = () => {};
+    const r = record();
+    const Safe = await ethers.getContractFactory("MockExecSafe");
+    const opSafe = await (await Safe.deploy([lender.address], 1)).getAddress();
+    const ownSafe = await (await Safe.deploy([lender.address], 1)).getAddress();
+    const roles = rolesFor(r, "plan");
+    expect(roles).to.have.length(7);   // six plan contracts and this deployment's own identity registry
+
+    const dry = await transferControl({ ethers, signer: lender, record: r, network: NET, product: "plan", operatorSafe: opSafe, ownerSafe: ownSafe, dryRun: true, log: quiet });
+    expect(dry.wouldNominate).to.have.length(7);
+
+    await transferControl({ ethers, signer: lender, record: r, network: NET, product: "plan", operatorSafe: opSafe, ownerSafe: ownSafe, log: quiet });
+    const factory = await ethers.getContractAt("PurchasePlanFactory", r.purchasePlan.planFactory);
+    expect(await factory.operator()).to.equal(lender.address);   // nominated, not yet accepted
+    expect(await factory.pendingOperator()).to.equal(opSafe);
+
+    const acc = await acceptRoles({ ethers, signer: lender, record: r, network: NET, product: "plan", operatorSafe: opSafe, ownerSafe: ownSafe, log: quiet });
+    expect(acc.executed).to.have.length(7);
+    for (const role of roles) {
+      const c = new ethers.Contract(role.address, ["function operator() view returns (address)"], ethers.provider);
+      expect(await c.operator()).to.equal(opSafe);
+    }
+
+    // The old key is refused; the Safe can act (lowering the highest rate is immediate).
+    await expect(factory.connect(lender).setMaxAprBps(1500)).to.be.revertedWith("Caller is not the operator");
+    const safe = await ethers.getContractAt("MockExecSafe", opSafe);
+    const sig = ethers.concat([ethers.zeroPadValue(lender.address, 32), ethers.zeroPadValue("0x00", 32), "0x01"]);
+    const data = factory.interface.encodeFunctionData("setMaxAprBps", [1500]);
+    await expect(safe.execTransaction(r.purchasePlan.planFactory, 0, data, 0, 0, 0, 0, ethers.ZeroAddress, ethers.ZeroAddress, sig))
+      .to.emit(safe, "ExecutionSuccess");
+    expect(await factory.maxAprBps()).to.equal(1500n);
+
+    // A second run sends nothing: every role is already with its Safe.
+    const again = await transferControl({ ethers, signer: lender, record: r, network: NET, product: "plan", operatorSafe: opSafe, ownerSafe: ownSafe, log: quiet });
+    expect(again.nominated).to.have.length(0);
+    expect(again.skipped).to.have.length(7);
   });
 });

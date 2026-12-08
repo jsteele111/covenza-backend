@@ -19,8 +19,8 @@
  *     each call to propose in the Safe app (to, data), and the signers approve
  *     it there. Run it again afterwards: it confirms what was accepted.
  *
- * WHICH PRODUCT: as transfer-control.js, PRODUCT=carry | routed | all
- * (default: everything recorded, so the routed contracts cannot be missed).
+ * WHICH PRODUCT: as transfer-control.js, PRODUCT=carry | routed | plan | all
+ * (default: everything recorded, so no product's contracts can be missed).
  *
  * Usage:
  *   npx hardhat run scripts/safe-accept-roles.js --network sepolia

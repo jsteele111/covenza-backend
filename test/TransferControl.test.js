@@ -95,6 +95,31 @@ describe("transfer-control.js and safe-accept-roles.js: both products to the Saf
       expect(() => rolesFor(record, "everything")).to.throw(/PRODUCT must be/);
       expect(() => rolesFor({ ...record, routed: undefined }, "routed")).to.throw(/No routed deployment/);
     });
+
+    it("the Purchase Plan (8 Dec 2026): six operator roles, the shared identity registry once, and included in \"all\" when recorded", function () {
+      const a = (n) => ethers.getAddress("0x" + String(n).padStart(40, "0"));
+      const purchasePlan = {
+        planFactory: a(101), planAssetSettings: a(102), assetRegistry: a(103), insurancePool: a(104),
+        priceRouter: a(105), swapExecutor: a(106), kycRegistry: record.kycRegistry, kycShared: true,
+      };
+      const withPlan = { ...record, purchasePlan };
+      const plan = rolesFor(withPlan, "plan");
+      expect(plan.map((r) => r.label)).to.deep.equal([
+        "Plan factory operator", "Plan settings operator", "Plan AssetRegistry operator", "Plan InsurancePool operator",
+        "Plan PriceRouter operator", "Plan SwapExecutor operator", "KYCRegistry operator (shared)",
+      ]);
+      expect(plan.every((r) => r.kind === "operator")).to.equal(true);
+      // "all" adds the six plan roles to the nine, and the shared registry only once.
+      expect(defaultProduct(withPlan)).to.equal("all");
+      const everything = rolesFor(withPlan, "all");
+      expect(everything).to.have.length(15);
+      expect(everything.filter((r) => r.address.toLowerCase() === record.kycRegistry.toLowerCase())).to.have.length(1);
+      // A record with only carry and the plan (Sepolia today): "all" is both, no routed needed.
+      const carryAndPlan = { ...withPlan, routed: undefined };
+      expect(defaultProduct(carryAndPlan)).to.equal("all");
+      expect(rolesFor(carryAndPlan, "all")).to.have.length(10);
+      expect(() => rolesFor(record, "plan")).to.throw(/No Purchase Plan deployment/);
+    });
   });
 
   describe("Refusals: nothing is sent", function () {

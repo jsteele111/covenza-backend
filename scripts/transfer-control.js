@@ -20,15 +20,20 @@
  * indistinguishable from a working one until the moment you need it, which
  * under a one-step transfer is the moment after control is already gone.
  *
- * WHICH PRODUCT (aggregator build, security follow-up, 28 Nov 2026):
+ * WHICH PRODUCT (aggregator build, security follow-up, 28 Nov 2026; the
+ * Purchase Plan added 8 Dec 2026):
  *   PRODUCT=carry   the carry contracts: AssetRegistry, KYCRegistry,
  *                   InsurancePool (operator), VaultFactory (owner)
  *   PRODUCT=routed  the routed contracts (deployed-addresses.json -> routed):
  *                   its AssetRegistry, InsurancePool, PriceRouter and
  *                   SwapExecutor (operator) and VaultFactory (owner), plus the
  *                   shared KYCRegistry if this key still holds it
- *   PRODUCT=all     both (the default when a routed deployment is recorded),
- *                   so no contract can be forgotten
+ *   PRODUCT=plan    the Purchase Plan (deployed-addresses.json -> purchasePlan):
+ *                   its PurchasePlanFactory, PlanAssetSettings, AssetRegistry,
+ *                   InsurancePool, PriceRouter and SwapExecutor, all operator
+ *                   roles (it has no owner role), plus the shared KYCRegistry
+ *   PRODUCT=all     every product recorded for the network (the default when
+ *                   more than carry is recorded), so no contract is forgotten
  * A contract already held by, or already nominated to, its Safe is reported
  * and skipped. Any other holder aborts the run before anything is sent.
  *
@@ -73,19 +78,22 @@ const same = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
  * A contract shared by both products (the identity registry) appears once.
  */
 function rolesFor(record, product) {
-  if (!["carry", "routed", "all"].includes(product)) throw new Error(`PRODUCT must be carry, routed or all, not "${product}".`);
+  if (!["carry", "routed", "plan", "all"].includes(product)) throw new Error(`PRODUCT must be carry, routed, plan or all, not "${product}".`);
   const roles = [];
   const add = (label, address, kind) => {
     if (!address) throw new Error(`The deployment record has no address for ${label}.`);
     if (!roles.some((r) => same(r.address, address))) roles.push({ label, address, kind });
   };
-  if (product === "carry" || product === "all") {
+  // "all" covers each product that is recorded; naming a product that is not
+  // recorded is an error.
+  const all = product === "all";
+  if (product === "carry" || (all && record.vaultFactory)) {
     add("AssetRegistry operator", record.assetRegistry, "operator");
     add("KYCRegistry operator", record.kycRegistry, "operator");
     add("InsurancePool operator", record.insurancePool, "operator");
     add("VaultFactory owner", record.vaultFactory, "owner");
   }
-  if (product === "routed" || product === "all") {
+  if (product === "routed" || (all && record.routed)) {
     const r = record.routed;
     if (!r) throw new Error("No routed deployment is recorded for this network (deployed-addresses.json -> routed).");
     add("Routed AssetRegistry operator", r.assetRegistry, "operator");
@@ -95,12 +103,24 @@ function rolesFor(record, product) {
     add("Routed VaultFactory owner", r.vaultFactory, "owner");
     add(r.kycShared ? "KYCRegistry operator (shared)" : "Routed KYCRegistry operator", r.kycRegistry, "operator");
   }
+  if (product === "plan" || (all && record.purchasePlan)) {
+    const p = record.purchasePlan;
+    if (!p) throw new Error("No Purchase Plan deployment is recorded for this network (deployed-addresses.json -> purchasePlan).");
+    add("Plan factory operator", p.planFactory, "operator");
+    add("Plan settings operator", p.planAssetSettings, "operator");
+    add("Plan AssetRegistry operator", p.assetRegistry, "operator");
+    add("Plan InsurancePool operator", p.insurancePool, "operator");
+    add("Plan PriceRouter operator", p.priceRouter, "operator");
+    add("Plan SwapExecutor operator", p.swapExecutor, "operator");
+    add(p.kycShared ? "KYCRegistry operator (shared)" : "Plan KYCRegistry operator", p.kycRegistry, "operator");
+  }
+  if (roles.length === 0) throw new Error("No deployment is recorded for this network.");
   return roles;
 }
 
 /** The product to hand over when PRODUCT is not set: everything recorded. */
 function defaultProduct(record) {
-  return record.routed ? "all" : "carry";
+  return record.routed || record.purchasePlan ? "all" : "carry";
 }
 
 /** Contract handles and current holders for each role. */
@@ -154,7 +174,8 @@ async function transferControl(o) {
     }
   }
   // The deploy scripts record the Safe the deployment was made for.
-  for (const [where, intended] of [["the carry record", record.intendedOperatorSafe], ["the routed record", record.routed && record.routed.intendedOperatorSafe]]) {
+  for (const [where, intended] of [["the carry record", record.intendedOperatorSafe], ["the routed record", record.routed && record.routed.intendedOperatorSafe],
+    ["the Purchase Plan record", record.purchasePlan && record.purchasePlan.intendedOperatorSafe]]) {
     if (intended && !same(intended, o.operatorSafe)) {
       throw new Error(`OPERATOR_SAFE ${o.operatorSafe} is not the operator Safe named in ${where} (${intended}). Check the address before going on.`);
     }
