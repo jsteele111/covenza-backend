@@ -1,0 +1,51 @@
+{
+  "chainId": 11155111,
+  "uniswapFactory": "0xC231eb225bc98A6262326a6eB2bC0f9aF27E95FB",
+  "swapRouter02": "0x721Ff5b9AA86D7D3Ebb15E1FDC9Db1c2f8C44B72",
+  "quoterV2": "0x8B8B5Cb3Bd7Ef8CA77A7eA5EdF15b3E5718A42Bb",
+  "outageDetection": false,
+  "loanAsset": {
+    "symbol": "USDC",
+    "address": "0xd5f3F5005810369f59e987D31c58ac45C7a0F1b0",
+    "decimals": 6,
+    "feed": {
+      "feed": "0x31cF3D11803A94A3aE17B0cD8f2Bc89E7d93D105",
+      "maxAge": 86400,
+      "description": "USDC / USD"
+    },
+    "check": {
+      "token": "WETH",
+      "gapBps": 200
+    }
+  },
+  "assets": [
+    {
+      "symbol": "WETH",
+      "address": "0x6166892794FBAE7fC907ceB4578572Ff7B5151A1",
+      "decimals": 18,
+      "poolFee": 500,
+      "feed": {
+        "feed": "0xdF3B2A5E1319b03fB29E6CF5774D54E55f2E221a",
+        "maxAge": 7200,
+        "description": "ETH / USD"
+      },
+      "check": null,
+      "terms": {
+        "downPaymentBps": 2500,
+        "protectionFeeBps": 30,
+        "reserveLimitBps": 1000,
+        "maxPlanValue": "65000000000",
+        "openPlanCap": "650000000000"
+      }
+    }
+  ],
+  "aggregators": [],
+  "testSchedule": {
+    "instalmentInterval": 86400,
+    "gracePeriod": 86400
+  },
+  "pool": "0x9B23B5269D8D51B62806b1F21cA5FC6E0AaE9D67",
+  "liquidityHelper": "0x075261b3D89a9E3c3b392e4DC8F80A625a3254e8",
+  "note": "TEST tokens, stand-in feeds anyone can set, and our own Uniswap V3 on a testnet. Written by setup-sepolia-plan-pool.js.",
+  "createdAt": "2026-12-03T09:01:49.935Z"
+}

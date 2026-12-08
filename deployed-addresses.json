@@ -101,6 +101,103 @@
       "openedAt": "2026-11-25T07:17:39.834Z"
     },
     "operatorSafe": "0xb46d1415b7A877FD2f347b942fd9d55d7cc6F2e7",
-    "ownerSafe": "0xbc5a1099F3986399c4eCeb0b9E210Ab33b7F52eD"
+    "ownerSafe": "0xbc5a1099F3986399c4eCeb0b9E210Ab33b7F52eD",
+    "purchasePlan": {
+      "product": "Covenza Purchase Plan",
+      "chainId": 11155111,
+      "kycRegistry": "0x29fE0C0B71C814dcFf427C4D8cAeF820c4811dA8",
+      "kycShared": true,
+      "assetRegistry": "0x8DB2d815caD86eABF217205523621603F712aAE5",
+      "insurancePool": "0x69eBB2a181dC2bbB418792F4a3cFcc7aFA84Eb61",
+      "priceRouter": "0x98e282B343CAF567DEA278c60a7Eb38705F45961",
+      "swapExecutor": "0xC56493EA7FE8fF0688CcA79eCe7D4A0f9238beEF",
+      "planAssetSettings": "0x65A3f67A3d11e064317cE9A431398b16e36F1FC9",
+      "vaultImplementation": "0xa8d4bc7916206bE346724Bf7504a8930C8f4e4B7",
+      "planFactory": "0xa329c429F5774514e43F46fff5ec929dCF5704DF",
+      "planLens": "0xA54443f299B9a02c2A4900e8BA2BdBfc04A1aca5",
+      "uniswapTwapLibrary": "0x354a7E3076B53fdA516E494691c3e3A334AaC891",
+      "treasury": "0x2e6075b0B10c747357C2Bd58075af5e471f1f5F3",
+      "intendedOperatorSafe": null,
+      "loanAsset": "USDC",
+      "loanAssetDecimals": 6,
+      "tokens": {
+        "USDC": "0xd5f3F5005810369f59e987D31c58ac45C7a0F1b0",
+        "WETH": "0x6166892794FBAE7fC907ceB4578572Ff7B5151A1"
+      },
+      "uniswap": {
+        "factory": "0xC231eb225bc98A6262326a6eB2bC0f9aF27E95FB",
+        "router": "0x721Ff5b9AA86D7D3Ebb15E1FDC9Db1c2f8C44B72",
+        "quoterV2": "0x8B8B5Cb3Bd7Ef8CA77A7eA5EdF15b3E5718A42Bb",
+        "pools": {
+          "WETH": {
+            "pool": "0x9B23B5269D8D51B62806b1F21cA5FC6E0AaE9D67",
+            "fee": 500,
+            "minLiquidity": "228217732293819463"
+          }
+        }
+      },
+      "prices": {
+        "USDC": {
+          "feed": "0x31cF3D11803A94A3aE17B0cD8f2Bc89E7d93D105",
+          "description": "USDC / USD",
+          "maxAge": 86400,
+          "minAnswer": "0",
+          "maxAnswer": "0",
+          "checkToken": "WETH",
+          "checkGapBps": 200
+        },
+        "WETH": {
+          "feed": "0xdF3B2A5E1319b03fB29E6CF5774D54E55f2E221a",
+          "description": "ETH / USD",
+          "maxAge": 7200,
+          "minAnswer": "0",
+          "maxAnswer": "0",
+          "checkToken": null,
+          "checkGapBps": 0
+        }
+      },
+      "assetTerms": {
+        "WETH": {
+          "downPaymentBps": 2500,
+          "protectionFeeBps": 30,
+          "reserveLimitBps": 1000,
+          "maxPlanValue": "65000000000",
+          "openPlanCap": "650000000000"
+        }
+      },
+      "launch": {
+        "instalmentCount": 3,
+        "instalmentInterval": 86400,
+        "plan": {
+          "gracePeriod": 86400,
+          "lateFeeUnits": 10,
+          "inKindWait": 604800,
+          "bountyRatePerHourBps": 5,
+          "bountyCapBps": 100,
+          "protocolFeeBps": 0,
+          "lateFee": "10000000"
+        },
+        "maxAprBps": 2000,
+        "buyerClaims": 7,
+        "lenderClaims": 2,
+        "revokedPolicy": "default-pay-surplus"
+      },
+      "aggregators": [],
+      "timelockDelay": 3600,
+      "deployer": "0x6C9317C1F839Ca166a9B92d925515BD1Fd533a68",
+      "drawCapBps": 2000,
+      "auditStatus": "PurchasePlanVault, PurchasePlanFactory, PlanAssetSettings, PurchasePlanLens, PriceRouter and SwapExecutor are NOT AUDITED. The AssetRegistry, InsurancePool and KYCRegistry are the audited contracts: Audited by Zealynx — fixes under verification, final report pending.",
+      "disclosures": [
+        "TEST NETWORK: test tokens and settings only."
+      ],
+      "deployedAt": "2026-12-03T09:46:37.302Z",
+      "deployedBlock": 12262341,
+      "demo": {
+        "offerId": "0",
+        "planA": "0x89Da5B61DE32658fE8890786C645f003a2AEe54D",
+        "planB": "0x59cb026FF1A5dA9c88eCc6ab86EC9Cf16AcFd504",
+        "openedAt": "2026-12-06T00:42:05.857Z"
+      }
+    }
   }
 }
