@@ -9,6 +9,8 @@ structural and the rest are a week of work plus an audit.
 partially enforced by a deploy guard. Items 7 and 8 are blocked; 9 is an audit.
 Fixes are marked inline.
 
+**Audit, 7 December 2026:** independent audit complete (Zealynx). See item 9.
+
 **Second review, 1 October 2026:** eleven further findings, items 10–20, recorded
 in their own section at the end. Two were HIGH and are fixed. One of them
 (item 10) showed that item 2 below was only half fixed: the withdrawal was
@@ -341,7 +343,15 @@ building the wrong thing.
 
 ---
 
-## 9. No audit — BLOCKING
+## 9. No audit — BLOCKING — **DONE: Zealynx final report, 7 December 2026**
+
+> **7 December 2026.** Zealynx audited the frozen code (`audit-freeze-2026-10`)
+> and reviewed the fixes. All 16 of its findings (7 Medium, 6 Low, 3
+> Informational; no Critical or High) are recorded as addressed at source
+> level, and each is tracked in the report itself. The report states it does
+> not certify deployment or runtime behaviour, so the configuration items in
+> this document still apply at mainnet. Report:
+> `audits/Zealynx-2026-12-07-Final.pdf`.
 
 Everything above is what one reviewer found in an afternoon, knowing where the
 bodies are. The protocol handles other people's money across four contracts,
