@@ -8,6 +8,10 @@
  * eligibility — is read back from the contracts, so a deploy that printed
  * "done" but left something unset shows up here as FAIL.
  *
+ * It also compares the code at each address with the code compiled from this
+ * checkout, byte for byte, so it proves which source the chain is running.
+ *
+ *   npx hardhat compile
  *   npx hardhat run scripts/verify-testnet-deploy.js --network robinhoodTestnet
  */
 const hre = require("hardhat");
@@ -18,6 +22,7 @@ const EXPECT = {
   timelockDelay: 3600,
   twapWindow: 60, twapToleranceBps: 300, swapBackGracePeriod: 90,
   insuredWindow: 5 * 86400,   // audit M-06: the contract default, left in place
+  insuredOutageExtension: 72 * 3600,   // M-06 fix review: fixed in code
   bountyRatePerHourBps: 3000, bountyCapBps: 200,
   drawCapBps: 1000, maxDrawShareBps: 500,
   requiredBorrowerClaims: 7, requiredLenderClaims: 2,
@@ -38,6 +43,27 @@ function check(label, ok, detail = "") {
 }
 const eq = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
+// Zero out the byte ranges that legitimately differ between the compiled
+// runtime code and what is on chain: immutables and linked library addresses.
+function mask(hex, ranges) {
+  const b = Buffer.from(hex.replace(/^0x/, ""), "hex");
+  for (const { start, length } of ranges) b.fill(0, start, start + length);
+  return b.toString("hex");
+}
+
+async function compiledRuntime(fqn) {
+  const [src, name] = fqn.split(":");
+  const info = await hre.artifacts.getBuildInfo(fqn);
+  const out = info.output.contracts[src][name].evm.deployedBytecode;
+  const ranges = [];
+  for (const refs of Object.values(out.immutableReferences || {})) ranges.push(...refs);
+  for (const libs of Object.values(out.linkReferences || {}))
+    for (const refs of Object.values(libs)) ranges.push(...refs);
+  // Unlinked placeholders are not hex; replace them before masking.
+  const code = out.object.replace(/__\$[0-9a-fA-F]{34}\$__/g, "0".repeat(40));
+  return { code, ranges };
+}
+
 async function main() {
   const { ethers } = hre;
   const network = hre.network.name;
@@ -56,6 +82,32 @@ async function main() {
     ...Object.entries(tokens).map(([s, a]) => [s, a]),
   ]) {
     check(`code at ${label}`, (await ethers.provider.getCode(addr)).length > 2, addr);
+  }
+
+  // --- Code on chain is the code compiled from this checkout -----------------
+  // Byte-for-byte, with immutables and library links masked. Compile the
+  // checkout first (npx hardhat compile); a FAIL here means the chain runs
+  // different source from the one checked out, e.g. a deploy from an older
+  // commit than the audited 8b7311a.
+  console.log("");
+  for (const [label, addr, fqn] of [
+    ["KYCRegistry", D.kycRegistry, "contracts/KYCRegistry.sol:KYCRegistry"],
+    ["AssetRegistry", D.assetRegistry, "contracts/AssetRegistry.sol:AssetRegistry"],
+    ["InsurancePool", D.insurancePool, "contracts/InsurancePool.sol:InsurancePool"],
+    ["VaultFactory", D.vaultFactory, "contracts/VaultFactory.sol:VaultFactory"],
+    ["VaultLens", D.vaultLens, "contracts/VaultLens.sol:VaultLens"],
+    ["Vault implementation", D.vaultImplementation, "contracts/Vault.sol:Vault"],
+    ["UniswapTwap library", D.uniswapTwapLibrary, "contracts/libraries/UniswapTwap.sol:UniswapTwap"],
+  ]) {
+    const onChain = await ethers.provider.getCode(addr);
+    const { code, ranges } = await compiledRuntime(fqn);
+    let ok = mask(onChain, ranges) === mask(code, ranges);
+    // A library's own runtime embeds its address at byte 1 (call protection).
+    if (!ok && label.includes("library")) {
+      const r = [...ranges, { start: 1, length: 20 }];
+      ok = mask(onChain, r) === mask(code, r);
+    }
+    check(`${label} code matches compiled source`, ok, addr);
   }
 
   const kyc = await ethers.getContractAt("KYCRegistry", D.kycRegistry);
@@ -87,6 +139,13 @@ async function main() {
   for (const k of ["twapWindow", "twapToleranceBps", "swapBackGracePeriod", "bountyRatePerHourBps", "bountyCapBps", "insuredWindow"]) {
     const v = Number(await reg[k]());
     check(`registry ${k} = ${EXPECT[k]}`, v === EXPECT[k], String(v));
+  }
+  {
+    // Audit M-06 fix review (8b7311a): the outage extension of insurance cover
+    // is a constant in code, not read from maxGraceExtension.
+    // A deployment from before the fix has no such function: report, not crash.
+    const v = await reg.INSURED_OUTAGE_EXTENSION().then(Number, () => null);
+    check(`registry INSURED_OUTAGE_EXTENSION = ${EXPECT.insuredOutageExtension}`, v === EXPECT.insuredOutageExtension, v === null ? "not present (pre-fix code)" : String(v));
   }
   for (const k of ["drawCapBps", "maxDrawShareBps"]) {
     const v = Number(await pool[k]());

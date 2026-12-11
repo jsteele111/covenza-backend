@@ -4,10 +4,10 @@
     "kycRegistry": "0x70e0bA845a1A0F2DA3359C97E0285013525FFC49",
     "assetRegistry": "0x99bbA657f2BbC93c02D617f8bA121cB8Fc104Acf",
     "insurancePool": "0x4826533B4897376654Bb4d4AD88B7faFD0C98528",
-    "vaultFactory": "0xc351628EB244ec633d5f21fBD6621e1a683B1181",
-    "vaultLens": "0x7bc06c482DEAd17c0e297aFbC32f6e63d3846650",
-    "vaultImplementation": "0x7969c5eD335650692Bc04293B07F5BF2e7A673C0",
-    "uniswapTwapLibrary": "0x2bdCC0de6bE1f7D2ee689a0342D76F52E8EFABa3",
+    "vaultFactory": "0xcbEAF3BDe82155F56486Fb5a1072cb8baAf547cc",
+    "vaultLens": "0xFD471836031dc5108809D173A067e8486B9047A3",
+    "vaultImplementation": "0xc351628EB244ec633d5f21fBD6621e1a683B1181",
+    "uniswapTwapLibrary": "0x7bc06c482DEAd17c0e297aFbC32f6e63d3846650",
     "treasury": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
     "tokens": {
       "tUSDG": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
@@ -40,7 +40,7 @@
     },
     "twapWindow": 60,
     "timelockDelay": 3600,
-    "deployedAt": "2026-10-25T07:53:40.726Z"
+    "deployedAt": "2026-12-11T00:09:32.974Z"
   },
   "arbitrumSepolia": {
     "network": "arbitrumSepolia",
@@ -72,12 +72,12 @@
   },
   "robinhoodTestnet": {
     "chainId": 46630,
-    "kycRegistry": "0x2c3D42c27b70AB4b86bCb108d6DA23673d1f802f",
-    "assetRegistry": "0x6a29b61D2009ec4A9231da28E58cfD201Bb54Cc2",
-    "insurancePool": "0xbd21aBe3e9e312CDabf34d7770287FBdfd6A79d0",
-    "vaultFactory": "0x0BDcD69D47a42aD889867A0B8f1Ea0f81f8d7272",
-    "vaultImplementation": "0xa48D7502Ce991dC2d7Bc94FC3C0b214b7f9DD535",
-    "uniswapTwapLibrary": "0x49d6EaA25303E61E334235a99087e93cbc6955b5",
+    "kycRegistry": "0x6b85b81D7DCb8aB31B5e8B00d572841800A143Cf",
+    "assetRegistry": "0xBd8d6bf99BF58f320edb35603d8Ca605D997605E",
+    "insurancePool": "0x6eb1113b92376DCa93162555d72b3fb186160ACC",
+    "vaultFactory": "0x85076a708cfa511115A7455E4cA13dC3874C86c1",
+    "vaultImplementation": "0xf33b1de44B8242b73d87586F13363C9eE8793A37",
+    "uniswapTwapLibrary": "0xfc3388D7Eab8Ac1Ee0EF65eFb7174Cdd7013f688",
     "treasury": "0x2e6075b0B10c747357C2Bd58075af5e471f1f5F3",
     "yieldVenue4626": "0x86d6b40BD8aE3f75F7850BCe7fCefbf6Ea960f53",
     "verifiedBorrower": "0x6369ffc9F3D8cdAB69Fa0e6C002ABE617A5D576D",
@@ -94,9 +94,9 @@
       "note": "REAL Uniswap V3, deployed by deploy-uniswap-testnet.js"
     },
     "twapWindow": 60,
-    "deployedAt": "2026-11-14T06:08:41.239Z",
+    "deployedAt": "2026-12-11T00:17:55.337Z",
     "operatorSafe": "0x0A2e01C8CE58a53E44cd475faDD0a376906E5B1c",
     "ownerSafe": "0x7FfCbd24b5EA061C1e5d478D608BcCc2eb45988B",
-    "vaultLens": "0x6d37CBB5C83dcBdC31f7f99C466E62f619B2644e"
+    "vaultLens": "0xd8f2371E45F2560FC9af7D8662264381Fa592FE4"
   }
 }

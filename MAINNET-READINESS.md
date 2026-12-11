@@ -1220,3 +1220,42 @@ same mechanism item 26 describes from the attacker's side.
   Deliberate (item 8): its 40% deposit exceeds its 25% maximum possible
   loss, so the pool's exposure on that tier is zero. Recorded here because it
   reads as an error on the dashboard.
+
+---
+
+# Testnet redeploy of the audited code — 11 December 2026
+
+A record of putting the code covered by Zealynx's final report (7 December
+2026) on chain. Branch `local-test` at `f0cdb24`, which merges `audit-fixes`
+through the M-06 fix review (`8b7311a`). No contract change.
+
+- **Tests on the merge:** 441 Hardhat passing; Foundry's 2 handler-path tests
+  and 10 invariants passing (128 runs, 38,400 calls, 0 reverts).
+- **Local rehearsal:** `deploy-local.js`, then the new
+  `scripts/check-local-deploy.js`: 29 passed, including byte-for-byte code
+  identity for all seven contracts.
+- **Deployed** with `TIMELOCK_DELAY=3600`. Announced and executed after the
+  hour: both test-wallet grants, the settlement config (60s TWAP window) and
+  the first factory wiring (M-05). Then the insurance seed (2,000 tUSDG), the
+  pool approvals with their minimum liquidity (M-01), and the demo mandates.
+- **Independent check:** `scripts/verify-testnet-deploy.js` now also compares
+  the code at each address with the code compiled from the checkout, with
+  immutables and library links masked, and reads `INSURED_OUTAGE_EXTENSION`.
+  Run first against the previous deployment as a control: 58 passed, 5 failed
+  (the four contracts built from changed code, and the missing constant).
+  Against the new deployment: **63 passed, 0 failed**.
+- **Heartbeat bot** restarted under pm2 against the new registry. A 47-minute
+  gap on 11 December (the host computer sleeping) was recorded as an outage
+  before any loan existed, so it affects no loan. Keep the host awake while
+  demo loans are open, or move the bot to an always-on host (item 16).
+- **Test grants** for the lender and borrower expire on 10 January 2027.
+
+| Contract | Address |
+|---|---|
+| KYCRegistry | `0x6b85b81D7DCb8aB31B5e8B00d572841800A143Cf` |
+| AssetRegistry | `0xBd8d6bf99BF58f320edb35603d8Ca605D997605E` |
+| InsurancePool | `0x6eb1113b92376DCa93162555d72b3fb186160ACC` |
+| VaultFactory | `0x85076a708cfa511115A7455E4cA13dC3874C86c1` |
+| VaultLens | `0xd8f2371E45F2560FC9af7D8662264381Fa592FE4` |
+| Vault implementation | `0xf33b1de44B8242b73d87586F13363C9eE8793A37` |
+| UniswapTwap | `0xfc3388D7Eab8Ac1Ee0EF65eFb7174Cdd7013f688` |
