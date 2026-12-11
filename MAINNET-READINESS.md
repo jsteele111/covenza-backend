@@ -9,6 +9,8 @@ structural and the rest are a week of work plus an audit.
 partially enforced by a deploy guard. Items 7 and 8 are blocked; 9 is an audit.
 Fixes are marked inline.
 
+**Audit, 7 December 2026:** independent audit complete (Zealynx). See item 9.
+
 **Second review, 1 October 2026:** eleven further findings, items 10–20, recorded
 in their own section at the end. Two were HIGH and are fixed. One of them
 (item 10) showed that item 2 below was only half fixed: the withdrawal was
@@ -277,8 +279,12 @@ assert that rather than trusting the operator to remember.
 
 > **Rerun (14 November 2026).** After the Zealynx M-06 fix (insured window) and
 > M-07 fix (exposure budget), the model now prices risk over term + the 5-day
-> window, evaluates terms from 60 seconds, every portfolio the budget allows at
-> correlations up to 1.0, and a fat-tail stress. Blue chip's premium is raised
+> window, evaluates terms from 60 seconds, single holdings and two-holding
+> splits of the budget at correlations up to 1.0, and a fat-tail stress. A
+> portfolio coverage check added in the M-07 fix review widens this to up to
+> three holdings, budget shares in 10% steps and correlations from 0 to 1; no
+> tested mix draws more than the worst single holding. It is a sampled check
+> over that grid, not a general bound. Blue chip's premium is raised
 > 100 → 250 bps: at 100 bps short Blue chip loans cleared the 3x target on the
 > baseline but not the stresses. Chosen settings now give at least 10.9x on the
 > baseline, 1.1x under fat tails and 1.4x under a full outage extension. **The
@@ -346,7 +352,15 @@ building the wrong thing.
 
 ---
 
-## 9. No audit — BLOCKING
+## 9. No audit — BLOCKING — **DONE: Zealynx final report, 7 December 2026**
+
+> **7 December 2026.** Zealynx audited the frozen code (`audit-freeze-2026-10`)
+> and reviewed the fixes. All 16 of its findings (7 Medium, 6 Low, 3
+> Informational; no Critical or High) are recorded as addressed at source
+> level, and each is tracked in the report itself. The report states it does
+> not certify deployment or runtime behaviour, so the configuration items in
+> this document still apply at mainnet. Report:
+> `audits/Zealynx-2026-12-07-Final.pdf`.
 
 Everything above is what one reviewer found in an afternoon, knowing where the
 bodies are. The protocol handles other people's money across four contracts,
@@ -695,6 +709,16 @@ receives the asset" rather than "nobody receives anything".
 > Configuration is timelocked in every direction; zero disables detection and
 > the production guard refuses that. Eleven tests in `OutageGrace.test.js`;
 > the three that matter fail against `a9b954b`.
+>
+> **Audit M-06 fix review (November 2026).** Insurance cover uses the same
+> outage walk, through `insuredCoverEnd()`, but capped at the fixed
+> `INSURED_OUTAGE_EXTENSION` (72 hours, the extension the solvency model
+> stresses), not at `maxGraceExtension`. A later `setOutageConfig` change can
+> therefore neither lengthen nor shorten a live loan's insurance cover.
+> `maxGraceExtension` (up to 7 days) now governs only the parties' grace, which
+> is not insured. Five tests in `RiskTiers.test.js` ("Fix review: the outage
+> extension of insurance cover is fixed at 72 hours"); two fail against the
+> previous `_distribute`.
 >
 > **Operational dependency:** an off-chain bot must call `heartbeat()` every
 > 5 minutes. Without it, any 30 minutes with no transaction reads as an

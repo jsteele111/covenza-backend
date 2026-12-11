@@ -8,14 +8,14 @@ Covenza removes that dependency. The principal is sent to a purpose-built vault,
 
 It is **low-collateral, not uncollateralised**, and it is **non-liquidating**. There are no margin calls and no forced closure mid-term. Deposit floors, exposure caps and term limits do the job that liquidation does elsewhere, which is why they are strict.
 
-**Status:** frozen for independent audit (Zealynx) at tag [`audit-freeze-2026-10`](https://github.com/jsteele111/covenza-backend/tree/audit-freeze-2026-10). Live on Robinhood Chain testnet against real Uniswap V3. Not deployed to mainnet.
+**Status:** live on Robinhood Chain testnet against real Uniswap V3. **Audited by Zealynx** (final report, 7 December 2026: [`audits/Zealynx-2026-12-07-Final.pdf`](audits/Zealynx-2026-12-07-Final.pdf)) on the code frozen at tag [`audit-freeze-2026-10`](https://github.com/jsteele111/covenza-backend/tree/audit-freeze-2026-10): no Critical or High findings; all 16 findings addressed at source level. Not deployed to mainnet.
 **Target:** Robinhood Chain, an Arbitrum Orbit L2, with lending against tokenised equities as the end goal. A test tokenised stock (tAAPL) is already listed on testnet with its own risk tier.
 
 ---
 
 ## Audit scope
 
-Counted on 25 October 2026, as non-blank, non-comment lines. The exact frozen commit will be confirmed with the auditor before the engagement starts.
+Frozen for audit at `fef1abc` (tag `audit-freeze-2026-10`): 12 files, 2,129 nSLOC, counted on 25 October 2026 as non-blank, non-comment lines. Zealynx reviewed this code from 4 November 2026 and recorded 16 findings: 7 Medium, 6 Low and 3 Informational, with no Critical or High. The fix review covered `c042518` (contracts) and `21bbc66` (model and docs), plus the later `d23e160` and `8b7311a`. All 16 are recorded as addressed at source level: M-06 as fixed, and M-07 with the note that the portfolio model covers only the cases evaluated. Final report: [`audits/Zealynx-2026-12-07-Final.pdf`](audits/Zealynx-2026-12-07-Final.pdf).
 
 | File | nSLOC | Responsibility |
 |---|---:|---|
@@ -229,7 +229,7 @@ is about 28,600 gas. Mainnet needs an always-on host.
 
 Stated plainly, because a reviewer will find them anyway. The full self-review is in [`MAINNET-READINESS.md`](MAINNET-READINESS.md).
 
-- **No independent audit yet.**
+- **The audit covers source code, not a deployment.** Zealynx's review does not certify production configuration, deployment or runtime behaviour, and off-chain services, deployment scripts and future identity providers were out of scope. Mainnet configuration (tier settings, pools, timelocks, Safes) must be checked separately, and anything changed after `8b7311a` is outside the audit.
 - **Tier parameters are placeholders.** Assumed volatilities and exposure caps are pending empirical calibration.
 - **Insurance payouts still depend on order.** Each draw is capped at 10% of the loan's principal and at 5% of what is left in the reserve, so a run of losses cannot empty the pool and every lender receives something, but earlier claimants receive more. Premiums are modelled, not yet calibrated against real losses (`scripts/model-insurance-solvency.js`). Item 8.
 - **Governance Safes are 1-of-1.** Co-signers must be added before mainnet.
